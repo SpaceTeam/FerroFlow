@@ -486,7 +486,7 @@ where
 mod tests {
     use std::{fs, path::PathBuf};
 
-    use chrono::Utc;
+    use crate::common::custom_chrono::Utc;
     use liquidcan::payloads::{CanDataType, CanDataValue};
     use toml::Value;
 

@@ -1,7 +1,8 @@
-use anyhow::Result;
-use liquidcan::payloads::CanDataValue;
-
 use crate::nodes::mapping::FieldType;
+use anyhow::Result;
+use chrono::DateTime;
+use chrono::Utc;
+use liquidcan::payloads::CanDataValue;
 
 use super::super::can_node::CanNode;
 use super::NodeManager;
@@ -31,8 +32,8 @@ pub struct NodeTelemetrySnapshot {
 
 #[derive(Clone, Debug)]
 pub struct FieldValueSnapshot {
-    pub node_id: u8,
     pub id: u8,
+    pub timestamp: DateTime<Utc>,
     pub node_name: String,
     pub raw_name: String,
     pub mapped_name: Option<String>,
@@ -42,8 +43,20 @@ pub struct FieldValueSnapshot {
     pub unit: String,
     pub logical: serde_json::Value,
 }
-
 impl<'a> NodeManager<'a> {
+    //TODO move somewhere else
+    pub fn raw_field_name_mapper(node_name: &str, raw_name: &str) -> String {
+        format!("{}:{}", node_name, raw_name)
+    }
+    /// maps the mapped name to the raw name, if no mapping exists
+    pub fn field_name_mapper(node_name: &str, mapped_name: Option<&str>, raw_name: &str) -> String {
+        match mapped_name {
+            None => {
+                format!("{}:{}", node_name, raw_name)
+            }
+            Some(mapped_name) => mapped_name.to_string(),
+        }
+    }
     pub fn nodes_snapshot(&self) -> Vec<NodeSnapshot> {
         let mut nodes = self
             .can_nodes
@@ -63,11 +76,16 @@ impl<'a> NodeManager<'a> {
                             .mapping
                             .get_mapping_for_raw(&node_name, &field.name)
                             .map(|mapping| mapping.mapping_entry.name.clone());
-                        let name = mapped_name.clone().unwrap_or_else(|| field.name.clone());
+
+                        let name = Self::field_name_mapper(
+                            &node_name,
+                            mapped_name.as_deref(),
+                            &field.name,
+                        );
                         FieldSnapshot {
                             id,
                             name,
-                            raw_name: field.name.clone(),
+                            raw_name: Self::raw_field_name_mapper(&node_name, &field.name),
                             mapped_name,
                             kind: field_type,
                         }
@@ -92,9 +110,7 @@ impl<'a> NodeManager<'a> {
                 let telemetry = node
                     .values
                     .iter()
-                    .filter_map(|value| {
-                        self.field_value_snapshot_from_node(*node.key(), &node, *value.key())
-                    })
+                    .filter_map(|value| self.field_value_snapshot_from_node(&node, *value.key()))
                     .collect::<Vec<_>>();
 
                 if telemetry.is_empty() {
@@ -117,7 +133,7 @@ impl<'a> NodeManager<'a> {
     ) -> Option<FieldValueSnapshot> {
         self.can_nodes
             .get(&node_id)
-            .and_then(|node| self.field_value_snapshot_from_node(node_id, &node, field_id))
+            .and_then(|node| self.field_value_snapshot_from_node(&node, field_id))
     }
 
     pub fn field_value_snapshot_by_mapped_name(
@@ -145,7 +161,6 @@ impl<'a> NodeManager<'a> {
 
     fn field_value_snapshot_from_node(
         &self,
-        node_id: u8,
         node: &CanNode,
         field_id: u8,
     ) -> Option<FieldValueSnapshot> {
@@ -155,7 +170,10 @@ impl<'a> NodeManager<'a> {
             .get(&field_id)
             .or_else(|| node.parameter_fields.get(&field_id))?;
 
-        let raw_value = node.values.get(&field_id).map(|value| value.1.clone())?;
+        let last_value = node.values.get(&field_id)?.clone();
+        let timestamp = last_value.0;
+        let raw_value = last_value.1;
+
         let raw_json = Self::can_data_value_to_json(raw_value.clone());
         let mapping = self.mapping.get_mapping_for_raw(node_name, &field.name);
 
@@ -192,12 +210,12 @@ impl<'a> NodeManager<'a> {
         };
 
         Some(FieldValueSnapshot {
-            node_id,
             id: field_id,
+            timestamp,
             node_name: node_name.clone(),
-            raw_name: field.name.clone(),
-            mapped_name,
             name,
+            raw_name: Self::raw_field_name_mapper(node_name, &field.name),
+            mapped_name,
             raw: raw_json,
             value,
             unit,

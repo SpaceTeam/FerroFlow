@@ -4,8 +4,8 @@ services:
     image: ferroflow:local
     network_mode: host
     volumes:
-      - ./docker/ferroflow-emulators.yml:/app/config.yml:ro
-      - ./docker/mappings:/app/mappings:ro
+      - ./docker/ferroflow-emulators.yml:/app/config.yml:ro,Z
+      - ./docker/mappings:/app/mappings:ro,Z
     restart: unless-stopped
 
   ecuemulator-1:
@@ -14,7 +14,7 @@ services:
     environment:
       CONFIG_PATH: /config/config.toml
     volumes:
-      - ./docker/ecuemulator/ecu1.toml:/config/config.toml:ro
+      - ./docker/ecuemulator/ecu1.toml:/config/config.toml:ro,Z
     restart: unless-stopped
 
   ecuemulator-2:
@@ -23,7 +23,7 @@ services:
     environment:
       CONFIG_PATH: /config/config.toml
     volumes:
-      - ./docker/ecuemulator/ecu2.toml:/config/config.toml:ro
+      - ./docker/ecuemulator/ecu2.toml:/config/config.toml:ro,Z
     restart: unless-stopped
 
   ecuemulator-3:
@@ -32,5 +32,5 @@ services:
     environment:
       CONFIG_PATH: /config/config.toml
     volumes:
-      - ./docker/ecuemulator/ecu3.toml:/config/config.toml:ro
+      - ./docker/ecuemulator/ecu3.toml:/config/config.toml:ro,Z
     restart: unless-stopped

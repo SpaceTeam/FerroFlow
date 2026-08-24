@@ -2,7 +2,7 @@
 # All three emulator configs expose the same raw telemetry/parameter names;
 # FerroFlow mapping translates them per node/device into domain-specific names.
 node_id = 13
-frequency = 0.3
+frequency = 1
 can_interface = "vcan0"
 firmware_hash = "0x123"
 liquid_hash = "0x123"

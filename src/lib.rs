@@ -3,6 +3,7 @@ use crate::events::EventDispatcher;
 use crate::nodes::NodeManager;
 
 pub mod can;
+pub mod common;
 pub mod config;
 pub mod db;
 pub mod events;

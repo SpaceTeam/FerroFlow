@@ -7,8 +7,8 @@ services:
       timescaledb:
         condition: service_healthy
     volumes:
-      - ./config.docker.yml:/app/config.yml:ro
-      - ./tests/mapping:/app/mappings:ro
+      - ./config.docker.yml:/app/config.yml:ro,Z
+      - ./tests/mapping:/app/mappings:ro,Z
     restart: unless-stopped
 
   timescaledb:
@@ -21,7 +21,7 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - timescaledb-data:/var/lib/postgresql/data
-      - ./migrations/2026-03-06-005113-0000_create_field_logs/up.sql:/docker-entrypoint-initdb.d/001_create_field_logs.sql:ro
+      - ./migrations/2026-03-06-005113-0000_create_field_logs/up.sql:/docker-entrypoint-initdb.d/001_create_field_logs.sql:ro,Z
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d ferroflow"]
       interval: 5s

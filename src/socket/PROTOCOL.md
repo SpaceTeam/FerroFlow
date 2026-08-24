@@ -83,6 +83,7 @@ Sent at connection and on request. Contains all current cached telemetry values 
                 "telemetry": [
                     {
                         "id": 10,
+                        "timestamp": 1710000001000,
                         "name": "tank_pressure",
                         "raw_name": "ECU:pressure_adc",
                         "mapped_name": "tank_pressure",
@@ -106,29 +107,28 @@ Sent when telemetry values change. Contains values that changed since the previo
 
 ```json
 {
-    "type": "telemetry_delta",
-    "content": {
-        "prev_timestamp": 1710000000000,
-        "timestamp": 1710000000020,
-        "nodes": [
-            {
-                "id": 5,
-                "name": "ECU",
-                "telemetry": [
-                    {
-                        "id": 10,
-                        "name": "tank_pressure",
-                        "raw_name": "ECU:pressure_adc",
-                        "mapped_name": "tank_pressure",
-                        "raw": 199,
-                        "value": 100.5,
-                        "unit": "bar",
-                        "logical": "High"
-                    }
-                ]
-            }
+  "type": "telemetry_delta",
+  "content": {
+    "nodes": [
+      {
+        "id": 5,
+        "name": "ECU",
+        "telemetry": [
+          {
+            "id": 10,
+            "timestamp": 1710000001000,
+            "name": "tank_pressure",
+            "raw_name": "ECU:pressure_adc",
+            "mapped_name": "tank_pressure",
+            "raw": 199,
+            "value": 100.5,
+            "unit": "bar",
+            "logical": "High"
+          }
         ]
-    }
+      }
+    ]
+  }
 }
 ```
 
@@ -220,14 +220,14 @@ The type of value set is defined by the `value_type` of the field reference.
 }
 ```
 
-### GetField
+### RequestField
 
 Requests the current value of a field from a node.
 The value is either the raw or the mapped value, depending on the `value_type` of the field reference.
 
 ```json
 {
-    "type": "get_field",
+    "type": "request_field",
     "content": {
         "field": {
           "value_type": "raw", 
@@ -239,7 +239,7 @@ The value is either the raw or the mapped value, depending on the `value_type` o
 
 ```json
 {
-    "type": "get_field",
+    "type": "request_field",
     "content": {
         "field": {
           "value_type": "mapped",

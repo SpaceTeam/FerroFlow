@@ -9,8 +9,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
+
+use crate::common::custom_chrono::Utc;
 
 use crate::{
     config::WebserverSocketConfig,
@@ -193,22 +194,22 @@ fn handle_command(
         "set_parameter" => {
             let command: SetParameterCommand = serde_json::from_value(incoming.content)
                 .with_context(|| "invalid set_parameter command content")?;
+
             match command.field {
-                FieldReferenceCommand::Mapped { name } => {
+                FieldReference::Mapped { field_name } => {
                     let value = command
                         .value
                         .as_f64()
-                        .with_context(|| format!("mapped parameter {name} requires a number"))?;
-                    node_manager.set_mapped_value(&name, value)
+                        .with_context(|| format!("parameter {field_name} requires a number"))?;
+                    node_manager.set_mapped_value(&field_name, value)
                 }
-                FieldReferenceCommand::Raw {
-                    node_name: _,
-                    field_name,
-                } => node_manager.set_raw_value(&field_name, command.value),
+                FieldReference::Raw { field_name } => {
+                    node_manager.set_raw_value(&field_name, command.value)
+                }
             }
         }
-        "get_field" => {
-            let command: GetFieldCommand = serde_json::from_value(incoming.content)
+        "request_field" => {
+            let command: RequestFieldCommand = serde_json::from_value(incoming.content)
                 .with_context(|| "invalid get_field command content")?;
             request_field(node_manager, &command.field)?;
 
@@ -251,16 +252,10 @@ fn send_nodes_message(stream: &mut TcpStream, node_manager: &NodeManager<'_>) ->
     send_message(stream, "nodes", NodesContent { nodes })
 }
 
-fn request_field(
-    node_manager: &NodeManager<'_>,
-    field_reference: &FieldReferenceCommand,
-) -> Result<()> {
+fn request_field(node_manager: &NodeManager<'_>, field_reference: &FieldReference) -> Result<()> {
     match field_reference {
-        FieldReferenceCommand::Mapped { name } => node_manager.request_value(name),
-        FieldReferenceCommand::Raw {
-            node_name,
-            field_name: _,
-        } => node_manager.request_value(node_name),
+        FieldReference::Mapped { field_name } => node_manager.request_value(field_name),
+        FieldReference::Raw { field_name } => node_manager.request_value(field_name),
     }
 }
 
@@ -382,25 +377,20 @@ struct IncomingMessage {
 
 #[derive(Deserialize)]
 struct SetParameterCommand {
-    field: FieldReferenceCommand,
+    field: FieldReference,
     value: serde_json::Value,
 }
 
 #[derive(Deserialize)]
-struct GetFieldCommand {
-    field: FieldReferenceCommand,
+struct RequestFieldCommand {
+    field: FieldReference,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum FieldReferenceCommand {
-    Mapped {
-        name: String,
-    },
-    Raw {
-        node_name: String,
-        field_name: String,
-    },
+#[serde(tag = "value_type", rename_all = "snake_case")]
+enum FieldReference {
+    Mapped { field_name: String },
+    Raw { field_name: String },
 }
 
 #[derive(Serialize)]
@@ -515,45 +505,323 @@ impl FieldGetResponseContent {
 
 #[cfg(test)]
 mod tests {
+    use std::{net::TcpListener, sync::mpsc, time::Duration};
+
+    use liquidcan::{CanMessage, CanMessageId, payloads};
+    use serde_json::json;
+
+    use crate::{
+        events::{Event, EventDispatcher, EventKind},
+        nodes::{NodeManager, mapping::Mapping},
+    };
+
     use super::*;
 
     #[test]
-    fn parses_mapped_field_command_reference() {
-        let command: GetFieldCommand = serde_json::from_value(serde_json::json!({
+    fn protocol_parses_mapped_field_reference_with_value_type_and_name() {
+        let command: RequestFieldCommand = serde_json::from_value(json!({
             "field": {
-                "type": "mapped",
-                "name": "tank_pressure"
+                "value_type": "mapped",
+                "field_name": "tank_pressure"
             }
         }))
-        .expect("mapped command should parse");
+        .expect("mapped protocol field reference should parse");
 
         assert_eq!(
             command.field,
-            FieldReferenceCommand::Mapped {
-                name: "tank_pressure".to_string()
+            FieldReference::Mapped {
+                field_name: "tank_pressure".to_string(),
             }
         );
     }
 
     #[test]
-    fn parses_raw_field_command_reference() {
-        let command: SetParameterCommand = serde_json::from_value(serde_json::json!({
+    fn protocol_parses_raw_field_reference_with_value_type_and_name() {
+        let command: SetParameterCommand = serde_json::from_value(json!({
             "field": {
-                "type": "raw",
-                "node_name": "ECU",
-                "field_name": "valve_raw"
+                "value_type": "raw",
+                "field_name": "ECU:valve_raw"
             },
             "value": 42
         }))
-        .expect("raw command should parse");
+        .expect("raw protocol field reference should parse");
 
         assert_eq!(
             command.field,
-            FieldReferenceCommand::Raw {
-                node_name: "ECU".to_string(),
-                field_name: "valve_raw".to_string()
+            FieldReference::Raw {
+                field_name: "ECU:valve_raw".to_string(),
             }
         );
-        assert_eq!(command.value, serde_json::json!(42));
+        assert_eq!(command.value, json!(42));
+    }
+
+    #[test]
+    fn socket_messages_are_prefixed_with_two_byte_big_endian_json_length() {
+        let (mut client, mut server) = tcp_pair();
+
+        send_message(&mut server, "nodes", json!({ "nodes": [] })).expect("message should be sent");
+
+        let mut buffer = Vec::new();
+        let len = read_message(&mut client, &mut buffer)
+            .expect("read should succeed")
+            .expect("message should be complete");
+
+        assert_eq!(message_len_from_buffer(&buffer), Some(len));
+        assert_eq!(buffer[0..2], (len as u16).to_be_bytes());
+
+        let body: serde_json::Value =
+            serde_json::from_slice(&buffer[2..2 + len]).expect("body should be JSON");
+        assert_eq!(body, json!({ "type": "nodes", "content": { "nodes": [] } }));
+    }
+
+    #[test]
+    fn get_nodes_command_sends_nodes_message_described_by_protocol() {
+        let (mut client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        let mut timestamp = 0;
+
+        handle_command(
+            &mut server,
+            &manager,
+            br#"{"type":"get_nodes","content":{}}"#,
+            &mut timestamp,
+        )
+        .expect("get_nodes should succeed");
+
+        let message = read_json_message(&mut client);
+        assert_eq!(message["type"], "nodes");
+        assert_eq!(message["content"]["nodes"][0]["id"], 5);
+        assert_eq!(message["content"]["nodes"][0]["name"], "ECU");
+        assert!(
+            message["content"]["nodes"][0]["fields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({
+                    "id": 20,
+                    "type": "parameter",
+                    "name": "valve_opening",
+                    "raw_name": "ECU:valve_raw",
+                    "mapped_name": "valve_opening"
+                }))
+        );
+    }
+
+    #[test]
+    fn get_telemetry_command_sends_telemetry_message_described_by_protocol() {
+        let (mut client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![198, 0]));
+        let mut timestamp = 100;
+        Utc::set_timestamp(timestamp);
+        handle_command(
+            &mut server,
+            &manager,
+            br#"{"type":"get_telemetry","content":{}}"#,
+            &mut timestamp,
+        )
+        .expect("get_telemetry should succeed");
+
+        let message = read_json_message(&mut client);
+        assert_eq!(message["type"], "telemetry");
+
+        let field = &message["content"]["nodes"][0]["telemetry"][0];
+        assert_eq!(field["id"], 10);
+        assert_eq!(field["timestamp"], timestamp);
+        assert_eq!(field["name"], "tank_pressure");
+        assert_eq!(field["raw_name"], "ECU:pressure_adc");
+        assert_eq!(field["mapped_name"], "tank_pressure");
+        assert_eq!(field["raw"], 198);
+        assert_eq!(field["value"], 100.0);
+        assert_eq!(field["unit"], "bar");
+        assert_eq!(field["logical"], "High");
+    }
+
+    #[test]
+    fn request_field_command_dispatches_field_get_request() {
+        let (_client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "socket-test");
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        let mut timestamp = 0;
+
+        handle_command(
+            &mut server,
+            &manager,
+            br#"{
+                "type": "request_field",
+                "content": {
+                    "field": { "value_type": "raw", "field_name": "ECU:pressure_adc" }
+                }
+            }"#,
+            &mut timestamp,
+        )
+        .expect("request_field should succeed");
+
+        match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+            Event::SendCanMessage {
+                receiver_node_id,
+                message: CanMessage::FieldGetReq { payload },
+            } => {
+                assert_eq!(receiver_node_id, 5);
+                assert_eq!(payload.field_id, 10);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_parameter_command_dispatches_parameter_set_request() {
+        let (_client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "socket-test");
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        let mut timestamp = 0;
+
+        handle_command(
+            &mut server,
+            &manager,
+            br#"{
+                "type": "set_parameter",
+                "content": {
+                    "field": { "value_type": "mapped", "field_name": "valve_opening" },
+                    "value": 60.0
+                }
+            }"#,
+            &mut timestamp,
+        )
+        .expect("set_parameter should succeed");
+
+        match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+            Event::SendCanMessage {
+                receiver_node_id,
+                message: CanMessage::ParameterSetReq { payload },
+            } => {
+                assert_eq!(receiver_node_id, 5);
+                assert_eq!(payload.parameter_id, 20);
+                assert_eq!(payload.value, payloads::CanDataValue::UInt8(100));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_nonblocking(true).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    fn read_json_message(stream: &mut TcpStream) -> serde_json::Value {
+        let mut buffer = Vec::new();
+        let len = read_message(stream, &mut buffer)
+            .expect("read should succeed")
+            .expect("message should be complete");
+        serde_json::from_slice(&buffer[2..2 + len]).expect("body should be JSON")
+    }
+
+    fn test_mapping() -> Mapping {
+        Mapping::parse_mapping(
+            r##"
+[[mapping.ECU]]
+name = "tank_pressure"
+type = "telemetry"
+raw_field = "pressure_adc"
+value = { slope = 0.5, offset = 1.0, unit = "bar" }
+
+[[mapping.ECU.logical]]
+range = { min = 100 }
+value = "High"
+
+[[mapping.ECU.logical]]
+range = { max = 100 }
+value = "Normal"
+
+[[mapping.ECU]]
+name = "valve_opening"
+type = "parameter"
+raw_field = "valve_raw"
+value = { slope = 0.5, offset = 10.0, unit = "%" }
+"##,
+        )
+        .expect("mapping should parse")
+    }
+
+    fn register_test_node(manager: &NodeManager<'_>) {
+        let msg_id = CanMessageId::new()
+            .with_sender_id(5)
+            .with_receiver_id(liquidcan::NODE_ID_SERVER);
+
+        manager
+            .handle_node_info_announcement(
+                msg_id,
+                payloads::NodeInfoResPayload {
+                    tel_count: 1,
+                    par_count: 1,
+                    firmware_hash: 0,
+                    liquid_hash: 0,
+                    device_name: payloads::CanString::<53>::try_from("ECU").unwrap(),
+                },
+            )
+            .unwrap();
+
+        manager
+            .handle_field_registration(
+                msg_id,
+                payloads::FieldRegistrationPayload {
+                    field_id: 10,
+                    field_type: payloads::CanDataType::UInt16,
+                    field_name: payloads::CanString::<61>::try_from("pressure_adc").unwrap(),
+                },
+                true,
+            )
+            .unwrap();
+
+        manager
+            .handle_field_registration(
+                msg_id,
+                payloads::FieldRegistrationPayload {
+                    field_id: 20,
+                    field_type: payloads::CanDataType::UInt8,
+                    field_name: payloads::CanString::<61>::try_from("valve_raw").unwrap(),
+                },
+                false,
+            )
+            .unwrap();
+
+        let field_ids: &[u8] = &[10];
+        manager
+            .handle_telemetry_group_definition(
+                msg_id,
+                payloads::TelemetryGroupDefinitionPayload {
+                    group_id: 1,
+                    field_ids: (field_ids).try_into().unwrap(),
+                },
+            )
+            .expect("TODO: panic message");
+    }
+
+    fn insert_field_value(manager: &NodeManager<'_>, field_id: u8, value: payloads::CanDataValue) {
+        let msg_id = CanMessageId::new()
+            .with_sender_id(5)
+            .with_receiver_id(liquidcan::NODE_ID_SERVER);
+        manager
+            .handle_field_get_res(
+                msg_id,
+                payloads::FieldGetResPayload {
+                    field_id,
+                    field_status: payloads::FieldStatus::Ok,
+                    value,
+                },
+            )
+            .unwrap();
     }
 }
