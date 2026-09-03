@@ -1,6 +1,5 @@
 mod command;
 mod snapshots;
-mod telemetry_batch_buffer;
 
 pub use snapshots::{FieldValueSnapshot, NodeSnapshot, NodeTelemetrySnapshot};
 

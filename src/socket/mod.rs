@@ -428,6 +428,7 @@ struct TelemetryNodeContent {
 #[derive(Serialize)]
 struct TelemetryFieldContent {
     id: u8,
+    timestamp: i64,
     name: String,
     raw_name: String,
     mapped_name: Option<String>,
@@ -441,6 +442,7 @@ impl From<FieldValueSnapshot> for TelemetryFieldContent {
     fn from(value: FieldValueSnapshot) -> Self {
         Self {
             id: value.id,
+            timestamp: value.timestamp.timestamp_millis(),
             name: value.name,
             raw_name: value.raw_name,
             mapped_name: value.mapped_name,
@@ -614,9 +616,9 @@ mod tests {
         let dispatcher = EventDispatcher::new();
         let manager = NodeManager::new(&dispatcher, test_mapping());
         register_test_node(&manager);
-        insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![198, 0]));
         let mut timestamp = 100;
         Utc::set_timestamp(timestamp);
+        insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![198, 0]));
         handle_command(
             &mut server,
             &manager,
