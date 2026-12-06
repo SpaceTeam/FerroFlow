@@ -3,6 +3,7 @@ use crate::events::EventDispatcher;
 use crate::nodes::NodeManager;
 
 pub mod can;
+pub mod common;
 pub mod config;
 pub mod db;
 pub mod events;
@@ -47,6 +48,15 @@ pub fn run_with_dependencies(
             event_dispatcher,
             scope,
         );
+
+        if config.webserver_socket.enabled {
+            socket::spawn_webserver_socket_worker(
+                config.webserver_socket.clone(),
+                node_manager,
+                event_dispatcher,
+                scope,
+            );
+        }
 
         node_manager.start_node_registration();
 

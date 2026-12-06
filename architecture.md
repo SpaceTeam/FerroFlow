@@ -1,0 +1,84 @@
+
+# Basic Invariants:
+
+1. `CanNode.values` is FerroFlows authoritative latest-value cache.
+2. Values stored inside the node cache must not be CanDataValue::Raw
+3. Mapped values are derived from the raw data produced by the nodes
+4. Logical values are derived from the mapped values
+5. Database and sockets have different batching policies:
+   - Database: Every value is stored in the database (no leaving out of values that were updated multiple times in a batching window)
+   - Sockets: Values are accumulated and sent in batches (e.g., every xxms)
+6. The Cache is updated before events are emitted. Field-Update events carry the sample that caused them. Consumers mustn't re-read from the cache after receiving an event.
+7. Every registered field can be addressed by its raw identity (node_name:field_name) or its mapped name (field_name), if it exists. Both are unique across all nodes.
+
+# Glossary:
+## Field Identity
+A fields internal identity is:
+```rust
+struct FieldKey {
+    node_id: u8,
+    field_id: u8,
+}
+```
+The raw human-facing identity is:
+```text
+RawName = "<node_name>:<field_name>"
+```
+neither the node_name nor the field_name may contain a `:` character, as it is used as a separator in the raw name.
+
+Optionally, the field can be addressed by it's mapped name, which is unique across all nodes:
+```text
+MappedName = "<mapped_name>"
+``` 
+## Raw Value
+A decoded CanDataValue in the ECU’s registered data type.
+
+Example:
+
+ ```rust                                                                                                                                                                                                             
+   CanDataValue::UInt16(198)                                                                                                                                                                                         
+ ```                                                                                                                                                                                                                 
+
+`CanDataValue::Raw(Vec<u8>)` must not be stored in the latest-value cache. It must first be decoded into the registered CAN type.
+## Mapped Value
+The Mapped value is the value of the field after applying an optional mapping function:
+```text
+    MappedValue = raw * slope + offset
+```
+## Logical Value
+An optional logical value is a label that can be assigned to a field based on its mapped value.
+Logical values are defined in the mapping configuration and can be used to categorize the field's state (e.g., "High", "Normal", "Low").
+## Timestamps
+- Sample timestamp: when FerroFlow received/decoded that field sample.
+- Message timestamp: when a full or delta socket message was generated.
+
+# Telemetry
+telemetry and telemetry_delta contain only fields registered as telemetry.
+
+# Field Update Behaviour
+
+| Input                               | Update latest cache? | Domain value event? | Socket telemetry delta? | Database? | Error Message?         |                                                                                                                      
+|-------------------------------------|----------------------|---------------------|-------------------------|-----------|------------------------|                                                                                                                                                                                             
+| TelemetryGroupUpdate                | Yes                  | Yes                 | Yes                     | Yes       |                        |                                                                                                                                                                  
+| Successful FieldGetRes              | Yes                  | Yes                 | No; send field response | Yes       |                        |                                                                                                                                            
+| Failed FieldGetRes                  | No                   | No                  | No; send error          | No        | Yes (Console + Socket) |                                                                                                                                        
+| Successful ParameterSetConfirmation | Yes                  | Yes                 | No telemetry delta      | Yes       |                        |                                                                                                                                    
+| Failed ParameterSetConfirmation     | No                   | No                  | No; send error          | No        | Yes (Console + Socket) |
+
+
+# Socket
+
+## Request Field
+ The request field command does not require distinction between requesting the raw/mapped values, as the response will always contain both
+## Reconnection
+After reconnection any Delta buffers are cleared and the data is transmitted from an empty state. 
+
+# Field Selection/Representation
+Fields can be selected by their qualified raw name(`<node_name>:<field_name>`) or by their mapped name (`<mapped_name>`).
+
+# Database
+All database changes will be made in a future update of FerroFlow. 
+
+# Mapping
+All Failures during mapping must be logged to the user over the console and socket
+

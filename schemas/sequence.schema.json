@@ -24,7 +24,7 @@
                 },
                 "value": {
                     "type": "number",
-                    "description": "Logical value of the parameter (see parameter mapping)."
+                    "description": "Mapped value of the parameter (see parameter mapping)."
                 }
             }
         },
@@ -54,7 +54,7 @@
                 },
                 "value": {
                     "type": "number",
-                    "description": "Logical value of the field (see parameter mapping)."
+                    "description": "Mapped value of the field (see parameter mapping)."
                 }
             }
         }
@@ -97,7 +97,7 @@
                 },
                 "interpolations": {
                     "type": "object",
-                    "description": "Mappings, how the param values should be interpolated",
+                    "description": "Regulates how and if values should be interpolated. If a field is not listed here, it will not be interpolated.",
                     "patternProperties": {
                         "^.+$": {
                             "type": "string",

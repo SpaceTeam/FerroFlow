@@ -1,10 +1,13 @@
 //! Contains code for managing the CAN nodes that are connected to FerroFlow, their fields and data types.
 
 mod can_node;
+mod field_value;
 pub mod mapping;
 mod node_manager;
 
-pub use node_manager::NodeManager;
+pub use field_value::{FieldDescriptor, FieldKey, FieldKind, FieldSelector, ValueRepresentation};
+
+pub use node_manager::{FieldValueSnapshot, NodeManager, NodeSnapshot, NodeTelemetrySnapshot};
 use std::{
     sync::mpsc::{self, RecvTimeoutError},
     time::{Duration, Instant},

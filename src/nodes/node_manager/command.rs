@@ -1,27 +1,27 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use liquidcan::{
     CanMessage,
     payloads::{CanDataType, CanDataValue, FieldGetReqPayload, ParameterSetReqPayload},
 };
 use serde_json::Value;
 
-use crate::{events, nodes::mapping};
+use super::NodeManager;
+use crate::events;
+use crate::nodes::{FieldKey, FieldKind, FieldSelector};
 
-use super::{NodeManager, ResolvedMappingTarget};
-
-impl<'a> NodeManager<'a> {
-    /// Sends a `FieldGetReq` for the raw field.
+impl NodeManager<'_> {
+    /// Sends a `FieldGetReq` for a registered field.
     ///
     /// The response is processed asynchronously by the normal CAN message handler.
-    pub fn request_value(&self, field_name: &str) -> Result<()> {
-        let (_, target) = self.resolve_mapping_by_name(field_name)?;
+    pub fn request_value(&self, selector: &FieldSelector) -> Result<()> {
+        let key = self.resolve_field_key(selector)?;
 
         self.event_dispatcher
             .dispatch(events::Event::SendCanMessage {
-                receiver_node_id: target.node_id,
+                receiver_node_id: key.node_id,
                 message: CanMessage::FieldGetReq {
                     payload: FieldGetReqPayload {
-                        field_id: target.field_id,
+                        field_id: key.field_id,
                     },
                 },
             });
@@ -29,58 +29,75 @@ impl<'a> NodeManager<'a> {
         Ok(())
     }
 
-    /// Writes a mapped value.
+    /// Writes a mapped parameter value.
     ///
-    /// The value is converted back to the raw CAN type using the inverse of the configured linear
-    /// mapping, then sent as a `ParameterSetReq`.
-    pub fn set_mapped_value(&self, field_name: &str, mapped_value: f64) -> Result<()> {
-        let (mapping_lookup, target) = self.resolve_mapping_by_name(field_name)?;
+    /// The mapping is inverted and the result is converted to the field's
+    /// registered CAN Datatype before a `ParameterSetReq` is sent.
+    pub fn set_mapped_value(&self, selector: &FieldSelector, mapped_value: f64) -> Result<()> {
+        let key = self.resolve_field_key(selector)?;
+        let descriptor = self.field_descriptor(key)?;
 
-        if mapping_lookup.mapping_entry.field_type != mapping::FieldType::Parameter {
-            anyhow::bail!(
-                "mapped field {field_name} is not writable because it is not a parameter"
+        if descriptor.kind != FieldKind::Parameter {
+            bail!(
+                "field {} is not writable because it is not a parameter",
+                descriptor.qualified_raw_name()
             );
         }
 
-        let raw_value = mapping_lookup
+        let mapping = self.get_mapping_for_key(key)?.with_context(|| {
+            format!(
+                "no mapping exists for field {}",
+                descriptor.qualified_raw_name()
+            )
+        })?;
+
+        let raw_value = mapping
             .mapping_entry
-            .raw_value_from_mapped(mapped_value, target.data_type)?;
-        self.dispatch_parameter_set(target, raw_value);
+            .raw_value_from_mapped(mapped_value, descriptor.data_type)?;
+        self.dispatch_parameter_set(key, raw_value);
 
         Ok(())
     }
 
-    /// Writes a raw CAN value.
-    pub fn set_raw_value(&self, field_name: &str, value: Value) -> Result<()> {
-        let (mapping_lookup, target) = self.resolve_mapping_by_name(field_name)?;
+    /// Writes a raw parameter value.
+    ///
+    /// Raw writes only require registered field metadata; the field does not
+    /// need to have a mapping.
+    pub fn set_raw_value(&self, selector: &FieldSelector, value: Value) -> Result<()> {
+        let key = self.resolve_field_key(selector)?;
+        let descriptor = self.field_descriptor(key)?;
 
-        if mapping_lookup.mapping_entry.field_type != mapping::FieldType::Parameter {
-            anyhow::bail!(
-                "mapped field {field_name} is not writable because it is not a parameter"
+        if descriptor.kind != FieldKind::Parameter {
+            bail!(
+                "field {} is not writable because it is not a parameter",
+                descriptor.qualified_raw_name()
             );
         }
 
-        let raw_value = json_value_to_can_data_value(value, target.data_type)?;
-
-        self.dispatch_parameter_set(target, raw_value);
+        let raw_value = json_value_to_can_data_value(value, descriptor.data_type)?;
+        self.dispatch_parameter_set(key, raw_value);
 
         Ok(())
     }
 
-    /// Writes a value, either raw or mapped depending on the field name format.
+    /// Compatibility wrapper used by sequences.
     ///
-    /// If `field_name` is a raw name, `value` is converted directly to a `CanDataValue` and sent as-is.
-    /// If `field_name` is a mapped name, `value` is converted using the inverse of the configured linear mapping before being sent.
+    /// A qualified raw name writes a raw value. A mapped name writes a mapped
+    /// value and applies the inverse mapping.
     pub fn set_value(&self, field_name: &str, value: Value) -> Result<()> {
-        if Self::is_mapped_name(field_name) {
-            self.set_mapped_value(field_name, json_value_to_f64(&value)?)?;
-        } else {
-            self.set_raw_value(field_name, value)?;
+        let selector = FieldSelector::from_name(field_name)?;
+        match selector {
+            FieldSelector::MappedName { .. } => {
+                self.set_mapped_value(&selector, json_value_to_f64(&value)?)
+            }
+            FieldSelector::RawName { .. } => self.set_raw_value(&selector, value),
+            FieldSelector::Key { .. } => {
+                unreachable!("a parsed name cannot produce a key selector")
+            }
         }
-        Ok(())
     }
 
-    fn dispatch_parameter_set(&self, target: ResolvedMappingTarget, raw_value: CanDataValue) {
+    fn dispatch_parameter_set(&self, target: FieldKey, raw_value: CanDataValue) {
         self.event_dispatcher
             .dispatch(events::Event::SendCanMessage {
                 receiver_node_id: target.node_id,
