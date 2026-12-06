@@ -454,7 +454,6 @@ impl<'a> NodeManager<'a> {
     /// Returns the latest cached mapped value selected by a legacy field name.
     ///
     /// `Ok(None)` means the mapping and raw field exist, but no value has been received yet.
-
     pub fn try_get_mapped_value(&self, field_name: &str) -> Result<Option<MappedValue>> {
         let selector = FieldSelector::from_name(field_name)?;
         self.try_get_mapped_value_for(&selector)
