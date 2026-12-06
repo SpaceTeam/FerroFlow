@@ -16,7 +16,9 @@ use crate::common::custom_chrono::Utc;
 use crate::{
     config::WebserverSocketConfig,
     events::{self, Event, EventKind},
-    nodes::{FieldValueSnapshot, NodeManager, NodeTelemetrySnapshot, mapping::FieldType},
+    nodes::{
+        FieldSelector, FieldValueSnapshot, NodeManager, NodeTelemetrySnapshot, mapping::FieldType,
+    },
 };
 
 const SOCKET_POLL_PERIOD: Duration = Duration::from_millis(50);
@@ -201,10 +203,12 @@ fn handle_command(
                         .value
                         .as_f64()
                         .with_context(|| format!("parameter {field_name} requires a number"))?;
-                    node_manager.set_mapped_value(&field_name, value)
+                    let selector = FieldSelector::from_name(&field_name)?;
+                    node_manager.set_mapped_value(&selector, value)
                 }
                 FieldReference::Raw { field_name } => {
-                    node_manager.set_raw_value(&field_name, command.value)
+                    let selector = FieldSelector::from_name(&field_name)?;
+                    node_manager.set_raw_value(&selector, command.value)
                 }
             }
         }
@@ -253,10 +257,11 @@ fn send_nodes_message(stream: &mut TcpStream, node_manager: &NodeManager<'_>) ->
 }
 
 fn request_field(node_manager: &NodeManager<'_>, field_reference: &FieldReference) -> Result<()> {
-    match field_reference {
-        FieldReference::Mapped { field_name } => node_manager.request_value(field_name),
-        FieldReference::Raw { field_name } => node_manager.request_value(field_name),
-    }
+    let field_name = match field_reference {
+        FieldReference::Mapped { field_name } | FieldReference::Raw { field_name } => field_name,
+    };
+    let selector = FieldSelector::from_name(field_name)?;
+    node_manager.request_value(&selector)
 }
 
 fn send_telemetry_message(

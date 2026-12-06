@@ -74,7 +74,7 @@ impl<'a> NodeManager<'a> {
                         // TODO: we should avoid having to look up the mapping every time
                         let mapped_name = self
                             .mapping
-                            .get_mapping_for_raw(&node_name, &field.name)
+                            .get_mapping_for_raw_field_name(&node_name, &field.name)
                             .map(|mapping| mapping.mapping_entry.name.clone());
 
                         let name = Self::field_name_mapper(
@@ -140,9 +140,11 @@ impl<'a> NodeManager<'a> {
         &self,
         mapped_name: &str,
     ) -> Result<Option<FieldValueSnapshot>> {
-        let (_, target) = self.resolve_mapping_by_name(mapped_name)?;
+        let key = self.resolve_field_key(&crate::nodes::FieldSelector::MappedName {
+            mapped_name: mapped_name.to_owned(),
+        })?;
 
-        Ok(self.field_value_snapshot_by_id(target.node_id, target.field_id))
+        Ok(self.field_value_snapshot_by_id(key.node_id, key.field_id))
     }
 
     pub(super) fn can_data_value_to_json(value: CanDataValue) -> serde_json::Value {
@@ -175,7 +177,9 @@ impl<'a> NodeManager<'a> {
         let raw_value = last_value.1;
 
         let raw_json = Self::can_data_value_to_json(raw_value.clone());
-        let mapping = self.mapping.get_mapping_for_raw(node_name, &field.name);
+        let mapping = self
+            .mapping
+            .get_mapping_for_raw_field_name(node_name, &field.name);
 
         let (mapped_name, name, value, unit, logical) = if let Some(mapping) = mapping {
             let mapped = mapping.mapping_entry.mapped_value(&raw_value).ok();

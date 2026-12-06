@@ -1,3 +1,4 @@
+use super::field_value::FieldKind;
 use anyhow::{Context, bail, ensure};
 use liquidcan::payloads::{CanDataType, CanDataValue};
 use serde::Deserialize;
@@ -79,12 +80,8 @@ fn default_min_inclusive() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum FieldType {
-    Telemetry,
-    Parameter,
-}
+/// Backwards-compatible name for the canonical field kind.
+pub type FieldType = FieldKind;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogicalValue {
@@ -207,6 +204,10 @@ impl Mapping {
     }
 
     pub fn get_mapping_for_name(&self, name: &str) -> Option<MappingLookupResult<'_>> {
+        self.get_mapping_for_mapped_name(name)
+    }
+
+    pub fn get_mapping_for_mapped_name(&self, name: &str) -> Option<MappingLookupResult<'_>> {
         self.mapping.iter().find_map(|(node, fields)| {
             fields
                 .iter()
@@ -218,7 +219,11 @@ impl Mapping {
         })
     }
 
-    pub fn get_mapping_for_raw(&self, node: &str, field: &str) -> Option<MappingLookupResult<'_>> {
+    pub fn get_mapping_for_raw_field_name(
+        &self,
+        node: &str,
+        field: &str,
+    ) -> Option<MappingLookupResult<'_>> {
         self.mapping
             .get_key_value(node)
             .and_then(|(node, mapping_entries)| {
@@ -683,12 +688,12 @@ raw_field = "valve_raw"
         .expect("mapping should parse");
 
         let telemetry = mapping
-            .get_mapping_for_raw("ECU", "pressure_adc")
+            .get_mapping_for_raw_field_name("ECU", "pressure_adc")
             .expect("telemetry mapping should exist");
         assert_eq!(telemetry.mapping_entry.name, "tank_pressure");
 
         let parameter = mapping
-            .get_mapping_for_raw("ECU", "valve_raw")
+            .get_mapping_for_raw_field_name("ECU", "valve_raw")
             .expect("parameter mapping should exist");
         assert_eq!(parameter.mapping_entry.name, "valve_opening");
     }

@@ -1,6 +1,8 @@
 mod command;
 mod snapshots;
 
+mod field_resolution;
+
 pub use snapshots::{FieldValueSnapshot, NodeSnapshot, NodeTelemetrySnapshot};
 
 use std::{collections::HashMap, sync::Mutex};
@@ -12,17 +14,15 @@ use dashmap::DashMap;
 use liquidcan::{
     CanMessage, CanMessageId,
     payloads::{
-        CanDataType, CanDataValue, FieldGetResPayload, FieldRegistrationPayload, HeartbeatPayload,
+        CanDataValue, FieldGetResPayload, FieldRegistrationPayload, HeartbeatPayload,
         NodeInfoResPayload, TelemetryGroupDefinitionPayload, TelemetryGroupUpdatePayload,
     },
 };
 
-use crate::nodes::mapping::{
-    self, LogicalValue, MappedValue, Mapping, MappingLookupResult, can_data_value_to_f64,
-};
-use crate::{common, db::FieldLog, events};
-
 use super::can_node::{CanNode, FieldInfo, RegistrationInfo, TelemetryGroupDefinition};
+use crate::nodes::mapping::{LogicalValue, MappedValue, Mapping, can_data_value_to_f64};
+use crate::nodes::{FieldKey, FieldSelector};
+use crate::{common, db::FieldLog, events};
 
 /// Manages the CAN nodes connected to FerroFlow.
 ///
@@ -388,39 +388,39 @@ impl<'a> NodeManager<'a> {
             .dispatch(events::Event::NodeListUpdated);
     }
 
-    fn is_mapped_name(field_name: &str) -> bool {
-        !field_name.contains(':')
-    }
-
-    /// Takes a raw or mapped field name, and returns the raw or mapped value, respectively.
+    /// Takes a raw or mapped field name and returns its numeric value.
     ///
-    /// That is, for raw field names, this returns the latest cached raw CAN value.
-    /// For mapped field names, this returns the latest cached value after applying the mapping's slope/offset conversion.
-    ///
-    /// Returns Err if the field name is invalid or applying the mapping failed.
-    /// Returns Ok(None) if the field name is valid but no value has been received yet.
+    /// Qualified raw names return the raw numeric value. Mapped names return the
+    /// value after applying the configured mapping.
     pub fn try_get_value(&self, field_name: &str) -> Result<Option<MappedValue>> {
-        if Self::is_mapped_name(field_name) {
-            self.try_get_mapped_value(field_name).with_context(|| {
-                format!("failed to get mapped value for field name '{field_name}'")
-            })
-        } else {
-            let Some(raw_value) = self.try_get_raw_value(field_name).with_context(|| {
-                format!("failed to get raw value for field name '{field_name}'")
-            })?
-            else {
-                return Ok(None);
-            };
+        let selector = FieldSelector::from_name(field_name)?;
+        match selector {
+            FieldSelector::MappedName { .. } => {
+                self.try_get_mapped_value_for(&selector).with_context(|| {
+                    format!("failed to get mapped value for field name '{field_name}'")
+                })
+            }
+            FieldSelector::RawName { .. } => {
+                let Some(raw_value) = self.try_get_raw_value_for(&selector).with_context(|| {
+                    format!("failed to get raw value for field name '{field_name}'")
+                })?
+                else {
+                    return Ok(None);
+                };
 
-            let numerical_representation =
-                can_data_value_to_f64(&raw_value).with_context(|| {
-                    format!("failed to convert raw value for field name '{field_name}' to f64")
-                })?;
+                let numerical_representation =
+                    can_data_value_to_f64(&raw_value).with_context(|| {
+                        format!("failed to convert raw value for field name '{field_name}' to f64")
+                    })?;
 
-            Ok(Some(MappedValue {
-                value: numerical_representation,
-                unit: String::new(), // this is a converted raw value which has no unit
-            }))
+                Ok(Some(MappedValue {
+                    value: numerical_representation,
+                    unit: String::new(),
+                }))
+            }
+            FieldSelector::Key { .. } => {
+                unreachable!("a parsed name cannot produce a key selector")
+            }
         }
     }
 
@@ -429,16 +429,21 @@ impl<'a> NodeManager<'a> {
         self.try_get_value(field_name).ok().flatten()
     }
 
-    /// Returns the latest cached raw CAN value.
+    /// Returns the latest cached raw CAN value selected by a legacy field name.
     ///
     /// This does not send a CAN request. Call `request_value` first if a fresh value is needed.
     ///
     /// Use this `try_` variant to distinguish missing values from invalid mappings or fields
     /// that have not registered yet.
     pub fn try_get_raw_value(&self, field_name: &str) -> Result<Option<CanDataValue>> {
-        let (_, target) = self.resolve_mapping_by_name(field_name)?;
+        let selector = FieldSelector::from_name(field_name)?;
+        self.try_get_raw_value_for(&selector)
+    }
 
-        Ok(self.latest_raw_value(&target))
+    /// Returns the latest cached raw CAN value without requiring a mapping.
+    pub fn try_get_raw_value_for(&self, selector: &FieldSelector) -> Result<Option<CanDataValue>> {
+        let key = self.resolve_field_key(selector)?;
+        Ok(self.latest_raw_value(key))
     }
 
     /// Convenience wrapper around `try_get_raw_value` that treats errors as missing values.
@@ -446,12 +451,25 @@ impl<'a> NodeManager<'a> {
         self.try_get_raw_value(field_name).ok().flatten()
     }
 
-    /// Returns the latest cached value after applying the mapping's slope/offset conversion.
+    /// Returns the latest cached mapped value selected by a legacy field name.
     ///
     /// `Ok(None)` means the mapping and raw field exist, but no value has been received yet.
+
     pub fn try_get_mapped_value(&self, field_name: &str) -> Result<Option<MappedValue>> {
-        let (mapping, target) = self.resolve_mapping_by_name(field_name)?;
-        let Some(raw_value) = self.latest_raw_value(&target) else {
+        let selector = FieldSelector::from_name(field_name)?;
+        self.try_get_mapped_value_for(&selector)
+    }
+
+    /// Returns the latest mapped value for a field selector.
+    pub fn try_get_mapped_value_for(
+        &self,
+        selector: &FieldSelector,
+    ) -> Result<Option<MappedValue>> {
+        let key = self.resolve_field_key(selector)?;
+        let mapping = self
+            .get_mapping_for_key(key)?
+            .with_context(|| format!("field {:?} has no mapping", key))?;
+        let Some(raw_value) = self.latest_raw_value(key) else {
             return Ok(None);
         };
 
@@ -468,15 +486,27 @@ impl<'a> NodeManager<'a> {
     /// Logical values are derived from the configured range table. If the mapping has no logical
     /// rules, this returns `Ok(None)` even when a mapped numeric value is available.
     pub fn try_get_logical_value(&self, field_name: &str) -> Result<Option<LogicalValue>> {
-        let Some(mapped_value) = self.try_get_mapped_value(field_name)? else {
+        let selector = FieldSelector::from_name(field_name)?;
+        self.try_get_logical_value_for(&selector)
+    }
+
+    /// Returns the logical value associated with a field's current mapped value.
+    /// Logical values are derived from the configured range table. If the mapping has no logical
+    /// rules, this returns `Ok(None)` even when a mapped numeric value is available.
+    pub fn try_get_logical_value_for(
+        &self,
+        selector: &FieldSelector,
+    ) -> Result<Option<LogicalValue>> {
+        let key = self.resolve_field_key(selector)?;
+        let mapping = self
+            .get_mapping_for_key(key)?
+            .with_context(|| format!("field {:?} has no mapping", key))?;
+        let Some(raw_value) = self.latest_raw_value(key) else {
             return Ok(None);
         };
+        let mapped_value = mapping.mapping_entry.mapped_value(&raw_value)?;
 
-        let mapping_lookup = self.lookup_mapping(field_name)?;
-
-        Ok(mapping_lookup
-            .mapping_entry
-            .logical_value(mapped_value.value))
+        Ok(mapping.mapping_entry.logical_value(mapped_value.value))
     }
 
     /// Convenience wrapper around `try_get_logical_value` that treats errors as missing values.
@@ -484,73 +514,11 @@ impl<'a> NodeManager<'a> {
         self.try_get_logical_value(field_name).ok().flatten()
     }
 
-    fn lookup_mapping(&self, field_name: &str) -> Result<MappingLookupResult<'_>> {
-        if Self::is_mapped_name(field_name) {
-            self.mapping
-                .get_mapping_for_name(field_name)
-                .with_context(|| format!("no mapping exists for {field_name}"))
-        } else {
-            let (node_name, raw_field_name) = field_name.split_once(':').unwrap();
-            self.mapping
-                .get_mapping_for_raw(node_name, raw_field_name)
-                .with_context(|| format!("no mapping exists for {field_name}"))
-        }
+    fn latest_raw_value(&self, key: FieldKey) -> Option<CanDataValue> {
+        self.can_nodes
+            .get(&key.node_id)
+            .and_then(|node| node.values.get(&key.field_id).map(|value| value.1.clone()))
     }
-
-    fn resolve_mapping_by_name(
-        &self,
-        field_name: &str,
-    ) -> Result<(MappingLookupResult<'_>, ResolvedMappingTarget)> {
-        let mapping_lookup = self.lookup_mapping(field_name)?;
-        let target = self
-            .resolve_mapping_target(&mapping_lookup)
-            .with_context(|| format!("mapped field {field_name} is not registered"))?;
-
-        Ok((mapping_lookup, target))
-    }
-
-    fn latest_raw_value(&self, target: &ResolvedMappingTarget) -> Option<CanDataValue> {
-        self.can_nodes.get(&target.node_id).and_then(|node| {
-            node.values
-                .get(&target.field_id)
-                .map(|value| value.1.clone())
-        })
-    }
-
-    /// Resolves a mapping entry to the currently registered node id, field id, and field type.
-    ///
-    /// Mappings are written against stable device/field names, but LiquidCAN requests need numeric
-    /// ids learned during node registration.
-    fn resolve_mapping_target(
-        &self,
-        mapping_lookup_result: &MappingLookupResult,
-    ) -> Option<ResolvedMappingTarget> {
-        self.can_nodes.iter().find_map(|node| {
-            if node.registration_info.device_name != mapping_lookup_result.node_name {
-                return None;
-            }
-
-            let fields = match mapping_lookup_result.mapping_entry.field_type {
-                mapping::FieldType::Telemetry => &node.telemetry_fields,
-                mapping::FieldType::Parameter => &node.parameter_fields,
-            };
-
-            fields
-                .iter()
-                .find(|(_, field)| field.name == mapping_lookup_result.mapping_entry.raw_field)
-                .map(|(field_id, field)| ResolvedMappingTarget {
-                    node_id: *node.key(),
-                    field_id: *field_id,
-                    data_type: field.data_type,
-                })
-        })
-    }
-}
-
-struct ResolvedMappingTarget {
-    node_id: u8,
-    field_id: u8,
-    data_type: CanDataType,
 }
 
 #[cfg(test)]
@@ -689,6 +657,90 @@ mod tests {
     }
 
     #[test]
+    fn resolves_registered_fields_by_key_raw_name_and_mapped_name() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        insert_test_node(&manager);
+
+        let expected = FieldKey {
+            node_id: 5,
+            field_id: 10,
+        };
+        assert_eq!(
+            manager
+                .resolve_field_key(&FieldSelector::from(expected))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            manager
+                .resolve_field_key(&field_selector("ECU:pressure_adc"))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            manager
+                .resolve_field_key(&field_selector("tank_pressure"))
+                .unwrap(),
+            expected
+        );
+
+        assert!(
+            manager
+                .resolve_field_key(&FieldSelector::from(FieldKey {
+                    node_id: 5,
+                    field_id: 99,
+                }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reads_and_requests_unmapped_fields_by_raw_name() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-send-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        insert_test_node(&manager);
+        let selector = field_selector("ECU:pressure_adc");
+
+        assert_eq!(
+            manager.try_get_raw_value_for(&selector).unwrap(),
+            Some(CanDataValue::UInt16(198))
+        );
+        assert!(manager.try_get_mapped_value_for(&selector).is_err());
+
+        manager
+            .request_value(&selector)
+            .expect("unmapped raw field should be requestable");
+        match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+            Event::SendCanMessage {
+                receiver_node_id,
+                message: CanMessage::FieldGetReq { payload },
+            } => {
+                assert_eq!(receiver_node_id, 5);
+                assert_eq!(payload.field_id, 10);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn writes_unmapped_parameters_by_raw_name() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-send-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        insert_test_node(&manager);
+
+        manager
+            .set_raw_value(&field_selector("ECU:valve_raw"), json!(42))
+            .expect("unmapped raw parameter should be writable");
+
+        assert_eq!(receive_parameter_set(&rx), (5, 20, CanDataValue::UInt8(42)));
+    }
+
+    #[test]
     fn writes_mapped_parameter_values_as_raw_can_values() {
         let dispatcher = EventDispatcher::new();
         let (tx, rx) = mpsc::channel();
@@ -698,7 +750,7 @@ mod tests {
         insert_test_node(&manager);
 
         manager
-            .set_mapped_value("valve_opening", 60.0)
+            .set_mapped_value(&field_selector("valve_opening"), 60.0)
             .expect("mapped parameter should be writable");
 
         assert_eq!(
@@ -717,7 +769,7 @@ mod tests {
         insert_test_node(&manager);
 
         manager
-            .set_raw_value("valve_opening", json!(42))
+            .set_raw_value(&field_selector("valve_opening"), json!(42))
             .expect("raw parameter should be writable");
 
         assert_eq!(receive_parameter_set(&rx), (5, 20, CanDataValue::UInt8(42)));
@@ -782,7 +834,7 @@ mod tests {
         insert_test_node(&manager);
 
         manager
-            .request_value("tank_pressure")
+            .request_value(&field_selector("tank_pressure"))
             .expect("mapped field should be requestable");
 
         let event = rx
@@ -811,7 +863,7 @@ mod tests {
         insert_test_node(&manager);
 
         let err = manager
-            .set_mapped_value("tank_pressure", 10.0)
+            .set_mapped_value(&field_selector("tank_pressure"), 10.0)
             .expect_err("telemetry mappings should not be writable");
         assert!(err.to_string().contains("is not writable"));
 
@@ -821,7 +873,7 @@ mod tests {
         ));
 
         let err = manager
-            .set_raw_value("tank_pressure", json!(1))
+            .set_raw_value(&field_selector("tank_pressure"), json!(1))
             .expect_err("telemetry mappings should not be writable");
         assert!(err.to_string().contains("is not writable"));
 
@@ -840,7 +892,11 @@ mod tests {
         let manager = NodeManager::new(&dispatcher, test_mapping());
         insert_test_node(&manager);
 
-        assert!(manager.set_mapped_value("valve_opening", f64::NAN).is_err());
+        assert!(
+            manager
+                .set_mapped_value(&field_selector("valve_opening"), f64::NAN)
+                .is_err()
+        );
         assert!(matches!(
             rx.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -857,7 +913,7 @@ mod tests {
         insert_test_node(&manager);
 
         let err = manager
-            .set_mapped_value("valve_opening", 1000.0)
+            .set_mapped_value(&field_selector("valve_opening"), 1000.0)
             .expect_err("out of range values should fail");
         assert!(err.to_string().contains("out of range"));
 
@@ -877,7 +933,7 @@ mod tests {
         insert_test_node(&manager);
 
         let err = manager
-            .set_mapped_value("valve_opening", 10.1)
+            .set_mapped_value(&field_selector("valve_opening"), 10.1)
             .expect_err("fractional inverse-mapped raw values should fail");
         assert!(err.to_string().contains("is not an integer"));
 
@@ -897,7 +953,7 @@ mod tests {
         insert_test_node(&manager);
 
         let err = manager
-            .request_value("tank_temp")
+            .request_value(&field_selector("tank_temp"))
             .expect_err("unregistered mappings should error");
         assert_eq!(err.to_string(), "mapped field tank_temp is not registered");
 
@@ -1045,6 +1101,10 @@ raw_field = "pump_enable_raw"
 "##,
         )
         .expect("mapping should parse")
+    }
+
+    fn field_selector(name: &str) -> FieldSelector {
+        FieldSelector::from_name(name).expect("test field name should be valid")
     }
 
     fn receive_parameter_set(rx: &mpsc::Receiver<Event>) -> (u8, u8, CanDataValue) {
