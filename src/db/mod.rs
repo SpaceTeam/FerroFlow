@@ -125,6 +125,11 @@ mod tests {
             field_id: 11,
             field_name: "temperature".into(),
             field_value: json!(42),
+            node_name: "ECU".into(),
+            mapped_name: Some("tank_temperature".into()),
+            field_kind: "telemetry".into(),
+            data_type: "uint16".into(),
+            source: "telemetry_update".into(),
         }];
 
         flush_batch(&mut conn, &mut batch).expect("batch insert should succeed");
@@ -153,6 +158,67 @@ mod tests {
             .first::<Timestamp>(&mut conn)
             .expect("timestamp query should succeed");
         assert_eq!(stored, timestamp);
+
+        let metadata = field_logs::table
+            .select((
+                field_logs::node_name,
+                field_logs::mapped_name,
+                field_logs::field_kind,
+                field_logs::data_type,
+                field_logs::source,
+            ))
+            .first::<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )>(&mut conn)
+            .expect("metadata query should succeed");
+        assert_eq!(
+            metadata,
+            (
+                Some("ECU".into()),
+                Some("tank_temperature".into()),
+                Some("telemetry".into()),
+                Some("uint16".into()),
+                Some("telemetry_update".into()),
+            )
+        );
+    }
+
+    #[test]
+    fn field_log_from_update_contains_field_metadata() {
+        use crate::nodes::{FieldDescriptor, FieldKey, FieldKind, FieldUpdate, FieldUpdateSource};
+        use liquidcan::payloads::{CanDataType, CanDataValue};
+
+        let timestamp = Timestamp::from_second(100).unwrap();
+        let log = FieldLog::from(&FieldUpdate {
+            field: FieldDescriptor {
+                key: FieldKey {
+                    node_id: 5,
+                    field_id: 20,
+                },
+                node_name: "ECU".into(),
+                raw_field_name: "valve_raw".into(),
+                mapped_name: Some("valve_opening".into()),
+                kind: FieldKind::Parameter,
+                data_type: CanDataType::UInt8,
+            },
+            timestamp,
+            value: CanDataValue::UInt8(100),
+            source: FieldUpdateSource::ParameterSetConfirmation,
+        });
+
+        assert_eq!(log.timestamp, timestamp);
+        assert_eq!((log.node_id, log.field_id), (5, 20));
+        assert_eq!(log.field_name, "valve_raw");
+        assert_eq!(log.field_value, json!(100));
+        assert_eq!(log.node_name, "ECU");
+        assert_eq!(log.mapped_name.as_deref(), Some("valve_opening"));
+        assert_eq!(log.field_kind, "parameter");
+        assert_eq!(log.data_type, "uint8");
+        assert_eq!(log.source, "parameter_set_confirmation");
     }
 
     fn start_timescaledb_test_database() -> (testcontainers::Container<GenericImage>, String) {

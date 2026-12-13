@@ -22,6 +22,7 @@ services:
     volumes:
       - timescaledb-data:/var/lib/postgresql/data
       - ./migrations/2026-03-06-005113-0000_create_field_logs/up.sql:/docker-entrypoint-initdb.d/001_create_field_logs.sql:ro,Z
+      - ./migrations/2026-12-14-120000-0000_add_field_log_metadata/up.sql:/docker-entrypoint-initdb.d/002_add_field_log_metadata.sql:ro,Z
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d ferroflow"]
       interval: 5s

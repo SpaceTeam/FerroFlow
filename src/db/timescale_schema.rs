@@ -9,5 +9,10 @@ diesel::table! {
         field_id -> Nullable<Int2>,
         field_name -> Nullable<Varchar>,
         field_value -> Jsonb,
+        node_name -> Nullable<Text>,
+        mapped_name -> Nullable<Text>,
+        field_kind -> Nullable<Text>,
+        data_type -> Nullable<Text>,
+        source -> Nullable<Text>,
     }
 }

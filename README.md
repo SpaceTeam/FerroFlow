@@ -18,7 +18,7 @@ This repository includes a multi-stage Docker build and a Docker Compose setup w
 docker compose up --build
 ```
 
-The compose file mounts `config.docker.yml` as `/app/config.yml` and uses host networking so the container can access host SocketCAN interfaces such as `can0`. Edit `config.docker.yml` to match your CAN interface(s), database URL, and mapping directory. The default compose setup initializes TimescaleDB with the `field_logs` migration on first start.
+The compose file mounts `config.docker.yml` as `/app/config.yml` and uses host networking so the container can access host SocketCAN interfaces such as `can0`. Edit `config.docker.yml` to match your CAN interface(s), database URL, and mapping directory. The default compose setup initializes TimescaleDB with the `field_logs` migrations on first start. A database volume created before a newer migration was added needs that migration applied manually (`diesel migration run`, see below).
 
 To build only the application image:
 
