@@ -180,6 +180,10 @@ impl Mapping {
                 !node.trim().is_empty(),
                 "mapping contains an entry with an empty node name"
             );
+            ensure!(
+                !node.contains(':'),
+                "mapping node name '{node}' cannot contain colons, which separate node and field in raw names"
+            );
             for field in fields {
                 field.validate().with_context(|| {
                     format!("mapping for node {} field {} is invalid", node, field.name)
@@ -257,6 +261,12 @@ impl MappingEntry {
             !self.raw_field.trim().is_empty(),
             "mapping {} has an empty raw_field",
             self.name
+        );
+        ensure!(
+            !self.raw_field.contains(':'),
+            "mapping {} has raw_field '{}', which cannot contain colons",
+            self.name,
+            self.raw_field
         );
         ensure!(
             self.value.slope.is_finite(),
@@ -580,6 +590,31 @@ raw_field = ""
         .expect_err("empty raw_field should fail validation");
 
         assert!(format!("{error:#}").contains("has an empty raw_field"));
+    }
+
+    #[test]
+    fn rejects_colons_in_node_and_raw_field_names() {
+        let error = Mapping::parse_mapping(
+            r#"
+[[mapping."EC:U"]]
+name = "x"
+type = "telemetry"
+raw_field = "f"
+"#,
+        )
+        .expect_err("node names with colons should fail validation");
+        assert!(format!("{error:#}").contains("cannot contain colons"));
+
+        let error = Mapping::parse_mapping(
+            r#"
+[[mapping.ECU]]
+name = "x"
+type = "telemetry"
+raw_field = "a:b"
+"#,
+        )
+        .expect_err("raw field names with colons should fail validation");
+        assert!(format!("{error:#}").contains("cannot contain colons"));
     }
 
     #[test]

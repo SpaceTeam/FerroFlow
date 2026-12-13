@@ -20,6 +20,16 @@ pub enum FieldKind {
     Telemetry,
 }
 
+impl FieldKind {
+    /// The lowercase name used in mapping files, socket messages and the database.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FieldKind::Parameter => "parameter",
+            FieldKind::Telemetry => "telemetry",
+        }
+    }
+}
+
 /// Describes a registered field and its optional application-facing alias.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldDescriptor {

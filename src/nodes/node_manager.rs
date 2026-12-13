@@ -97,12 +97,30 @@ impl<'a> NodeManager<'a> {
         node_info_res: NodeInfoResPayload,
     ) -> Result<()> {
         let node_id = can_msg_id.sender_id();
+        let device_name: String = node_info_res.device_name.into();
+
+        if device_name.contains(':') {
+            // Drop any earlier registration attempt, so this node's field registrations are
+            // rejected as well.
+            self.registering_nodes
+                .lock()
+                .map_err(|e| anyhow!("Mutex was poisoned: {}", e))?
+                .remove(&node_id);
+            return Err(self.report_node_error(
+                node_id,
+                None,
+                format!(
+                    "rejected node {node_id} named '{device_name}': node names must not contain ':'"
+                ),
+            ));
+        }
+
         let registration_info = RegistrationInfo {
             telemetry_count: node_info_res.tel_count,
             parameter_count: node_info_res.par_count,
             firmware_hash: node_info_res.firmware_hash,
             protocol_hash: node_info_res.liquid_hash,
-            device_name: node_info_res.device_name.into(),
+            device_name,
         };
 
         let node = CanNode::new(registration_info);
@@ -138,6 +156,20 @@ impl<'a> NodeManager<'a> {
 
         if let Some(node) = registering_nodes.get_mut(&node_id) {
             let id = field_registration.field_id;
+            if let Some(problem) =
+                Self::invalid_field_name(node, id, &field_info.name, is_telemetry)
+            {
+                // The field is not added, so the node won't finish registering.
+                return Err(self.report_node_error(
+                    node_id,
+                    Some(id),
+                    format!(
+                        "rejected field {id} of node {}: {problem}; the node will not finish registering",
+                        node.registration_info.device_name
+                    ),
+                ));
+            }
+
             if is_telemetry {
                 node.telemetry_fields.insert(id, field_info);
             } else {
@@ -417,6 +449,43 @@ impl<'a> NodeManager<'a> {
             ));
 
         Ok(())
+    }
+
+    /// Checks a field name before registering it. Raw names have the form `node:field`, so field
+    /// names must not contain `:` and must be unique within the node, across telemetry and
+    /// parameters. Registering the same field again (same ID and kind) is allowed.
+    fn invalid_field_name(
+        node: &CanNode,
+        field_id: u8,
+        name: &str,
+        is_telemetry: bool,
+    ) -> Option<String> {
+        if name.contains(':') {
+            return Some(format!("field name '{name}' contains ':'"));
+        }
+
+        let same_kind_fields = if is_telemetry {
+            &node.telemetry_fields
+        } else {
+            &node.parameter_fields
+        };
+        let other_kind_fields = if is_telemetry {
+            &node.parameter_fields
+        } else {
+            &node.telemetry_fields
+        };
+        let duplicate = same_kind_fields
+            .iter()
+            .find(|&(&id, field)| id != field_id && field.name == name)
+            .or_else(|| {
+                other_kind_fields
+                    .iter()
+                    .find(|(_, field)| field.name == name)
+            });
+
+        duplicate.map(|(&other_id, _)| {
+            format!("field name '{name}' is already used by field {other_id}")
+        })
     }
 
     /// Reports a problem with a node to the webserver and returns it as an error, so the CAN
@@ -863,69 +932,117 @@ mod tests {
     }
 
     #[test]
-    fn mapped_names_use_the_mapping_field_type_when_raw_names_collide() {
+    fn mapped_name_with_wrong_type_is_rejected() {
         let dispatcher = EventDispatcher::new();
-        let (tx, rx) = mpsc::channel();
-        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-send-listener");
         let mapping = Mapping::parse_mapping(
             r##"
 [[mapping.ECU]]
-name = "valve_command"
-type = "parameter"
-raw_field = "valve"
-value = { slope = 2.0, offset = 0.0 }
+name = "valve_opening"
+type = "telemetry"
+raw_field = "valve_raw"
 "##,
         )
         .expect("mapping should parse");
         let manager = NodeManager::new(&dispatcher, mapping);
+        // Registers valve_raw as a parameter.
+        insert_test_node(&manager);
 
-        // A node that reports a valve's state as telemetry and accepts commands for it as a
-        // parameter, both under the same raw name.
-        let mut node = CanNode::new(RegistrationInfo {
-            telemetry_count: 1,
-            parameter_count: 1,
-            firmware_hash: 0,
-            protocol_hash: 0,
-            device_name: "ECU".to_string(),
-        });
-        node.telemetry_fields.insert(
-            30,
-            FieldInfo {
-                data_type: CanDataType::UInt8,
-                name: "valve".to_string(),
-            },
-        );
-        node.parameter_fields.insert(
-            31,
-            FieldInfo {
-                data_type: CanDataType::UInt8,
-                name: "valve".to_string(),
-            },
-        );
-        manager.can_nodes.insert(5, node);
-
-        assert_eq!(
-            manager
-                .resolve_field_key(&field_selector("valve_command"))
-                .unwrap(),
-            FieldKey {
-                node_id: 5,
-                field_id: 31,
-            }
+        let error = manager
+            .resolve_field_key(&field_selector("valve_opening"))
+            .expect_err("a mapping with the wrong type should not resolve");
+        assert!(
+            format!("{error:#}")
+                .contains("declared as telemetry but ECU:valve_raw is registered as parameter"),
+            "{error:#}"
         );
 
-        manager
-            .set_mapped_value(&field_selector("valve_command"), 2.0)
-            .expect("mapped parameter should be writable");
-        assert_eq!(receive_parameter_set(&rx), (5, 31, CanDataValue::UInt8(1)));
-
-        // The parameter's mapping must not leak onto the telemetry field with the same raw name.
+        // The mismatched mapping doesn't apply to the field anywhere else either.
         let fields = &manager.nodes_snapshot()[0].fields;
-        let telemetry = fields.iter().find(|field| field.id == 30).unwrap();
-        assert_eq!(telemetry.mapped_name, None);
-        assert_eq!(telemetry.name, "ECU:valve");
-        let parameter = fields.iter().find(|field| field.id == 31).unwrap();
-        assert_eq!(parameter.mapped_name.as_deref(), Some("valve_command"));
+        let valve = fields.iter().find(|field| field.id == 20).unwrap();
+        assert_eq!(valve.mapped_name, None);
+    }
+
+    #[test]
+    fn registration_rejects_node_names_with_colons() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::NodeError], "test-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+
+        let error = announce_node(&manager, 5, "EC:U", 1, 0)
+            .expect_err("node names with ':' should be rejected");
+        assert!(format!("{error:#}").contains("must not contain ':'"));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(200)).unwrap(),
+            Event::NodeError {
+                node_id: 5,
+                field_id: None,
+                ..
+            }
+        ));
+
+        assert!(
+            register_field(&manager, 5, 10, "pressure", true).is_err(),
+            "the rejected node must not be registering"
+        );
+        assert!(manager.get_nodes().is_empty());
+    }
+
+    #[test]
+    fn registration_rejects_field_names_with_colons_or_duplicates() {
+        for (name, is_telemetry, expected) in [
+            ("a:b", false, "contains ':'"),
+            // A parameter with the same name as a telemetry field.
+            ("valve", false, "already used by field 10"),
+            // Two telemetry fields with the same name.
+            ("valve", true, "already used by field 10"),
+        ] {
+            let dispatcher = EventDispatcher::new();
+            let (tx, rx) = mpsc::channel();
+            dispatcher.subscribe(tx, vec![EventKind::NodeError], "test-listener");
+            let manager = NodeManager::new(&dispatcher, Mapping::default());
+            announce_node(&manager, 5, "ECU", 2, 1).unwrap();
+            register_field(&manager, 5, 10, "valve", true).unwrap();
+
+            let error = register_field(&manager, 5, 11, name, is_telemetry)
+                .expect_err("the field should be rejected");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(200)).unwrap(),
+                Event::NodeError {
+                    node_id: 5,
+                    field_id: Some(11),
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn registering_the_same_field_again_is_allowed() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "ECU", 1, 0).unwrap();
+
+        register_field(&manager, 5, 10, "valve", true).unwrap();
+        register_field(&manager, 5, 10, "valve", true)
+            .expect("registering the same field again is not a duplicate");
+
+        let field_ids: &[u8] = &[10];
+        manager
+            .handle_telemetry_group_definition(
+                message_from_node(5),
+                TelemetryGroupDefinitionPayload {
+                    group_id: 1,
+                    field_ids: field_ids.try_into().unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            manager.get_nodes().len(),
+            1,
+            "the node should be registered"
+        );
     }
 
     #[test]
@@ -1424,6 +1541,43 @@ raw_field = "pump_enable_raw"
 "##,
         )
         .expect("mapping should parse")
+    }
+
+    fn announce_node(
+        manager: &NodeManager<'_>,
+        node_id: u8,
+        name: &str,
+        telemetry_count: u8,
+        parameter_count: u8,
+    ) -> Result<()> {
+        manager.handle_node_info_announcement(
+            message_from_node(node_id),
+            NodeInfoResPayload {
+                tel_count: telemetry_count,
+                par_count: parameter_count,
+                firmware_hash: 0,
+                liquid_hash: 0,
+                device_name: liquidcan::payloads::CanString::<53>::try_from(name).unwrap(),
+            },
+        )
+    }
+
+    fn register_field(
+        manager: &NodeManager<'_>,
+        node_id: u8,
+        field_id: u8,
+        name: &str,
+        is_telemetry: bool,
+    ) -> Result<()> {
+        manager.handle_field_registration(
+            message_from_node(node_id),
+            FieldRegistrationPayload {
+                field_id,
+                field_type: CanDataType::UInt8,
+                field_name: liquidcan::payloads::CanString::<61>::try_from(name).unwrap(),
+            },
+            is_telemetry,
+        )
     }
 
     fn message_from_node(node_id: u8) -> CanMessageId {

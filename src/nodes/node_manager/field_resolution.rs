@@ -1,8 +1,5 @@
-use std::collections::HashMap;
+use anyhow::{Context, Result, anyhow, ensure};
 
-use anyhow::{Context, Result, anyhow};
-
-use crate::nodes::can_node::FieldInfo;
 use crate::nodes::{FieldDescriptor, FieldKey, FieldKind, FieldSelector, NodeManager};
 
 impl NodeManager<'_> {
@@ -24,52 +21,45 @@ impl NodeManager<'_> {
                     .mapping
                     .get_mapping_for_mapped_name(mapped_name)
                     .with_context(|| format!("no mapping exists for {mapped_name}"))?;
+                let node_name = mapping.node_name;
+                let raw_field_name = &mapping.mapping_entry.raw_field;
 
-                self.resolve_raw_name(
-                    mapping.node_name,
-                    &mapping.mapping_entry.raw_field,
-                    Some(mapping.mapping_entry.field_type),
-                )
-                .with_context(|| format!("mapped field {mapped_name} is not registered"))
+                let key = self
+                    .resolve_raw_name(node_name, raw_field_name)
+                    .with_context(|| format!("mapped field {mapped_name} is not registered"))?;
+
+                // Sanity check: Does what we got (telemetry vs parameter) match what was declared in the mapping?
+                let registered_kind = self.field_descriptor(key)?.kind;
+                let mapped_kind = mapping.mapping_entry.field_type;
+                ensure!(
+                    registered_kind == mapped_kind,
+                    "mapping {mapped_name} is declared as {} but {node_name}:{raw_field_name} is registered as {}",
+                    mapped_kind.as_str(),
+                    registered_kind.as_str()
+                );
+                Ok(key)
             }
             FieldSelector::RawName {
                 node_name,
                 raw_field_name,
-            } => self.resolve_raw_name(node_name, raw_field_name, None),
+            } => self.resolve_raw_name(node_name, raw_field_name),
         }
     }
 
     /// Finds a registered field by node name and raw field name.
-    ///
-    /// With `kind`, only fields of that kind are considered. Without it, telemetry fields are
-    /// searched before parameters.
-    fn resolve_raw_name(
-        &self,
-        node_name: &str,
-        raw_field_name: &str,
-        kind: Option<FieldKind>,
-    ) -> Result<FieldKey> {
+    fn resolve_raw_name(&self, node_name: &str, raw_field_name: &str) -> Result<FieldKey> {
         let node = self
             .can_nodes
             .iter()
             .find(|node| node.registration_info.device_name == node_name)
             .with_context(|| format!("no registered node found with name {node_name}"))?;
 
-        let find_in = |fields: &HashMap<u8, FieldInfo>| {
-            fields
-                .iter()
-                .find(|(_, field)| field.name == raw_field_name)
-                .map(|(&field_id, _)| field_id)
-        };
-        let telemetry_id = (kind != Some(FieldKind::Parameter))
-            .then(|| find_in(&node.telemetry_fields))
-            .flatten();
-        let field_id = telemetry_id
-            .or_else(|| {
-                (kind != Some(FieldKind::Telemetry))
-                    .then(|| find_in(&node.parameter_fields))
-                    .flatten()
-            })
+        let field_id = node
+            .telemetry_fields
+            .iter()
+            .chain(node.parameter_fields.iter())
+            .find(|(_, field)| field.name == raw_field_name)
+            .map(|(&field_id, _)| field_id)
             .with_context(|| {
                 format!(
                     "no registered field found with raw name {raw_field_name} in node {node_name}"
