@@ -10,6 +10,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 const DEFAULT_ADDR: &str = "127.0.0.1:8080";
+/// Every message starts with its length as a big-endian `u32`.
+const LENGTH_PREFIX_LEN: usize = 4;
 const POLL_PERIOD: Duration = Duration::from_millis(50);
 
 fn main() -> Result<()> {
@@ -265,14 +267,15 @@ fn read_messages(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Result<ReadSta
     }
 
     let mut messages = Vec::new();
-    while buffer.len() >= 2 {
-        let len = u16::from_be_bytes([buffer[0], buffer[1]]) as usize;
-        if buffer.len() < len + 2 {
+    while buffer.len() >= LENGTH_PREFIX_LEN {
+        let prefix: [u8; LENGTH_PREFIX_LEN] = buffer[..LENGTH_PREFIX_LEN].try_into().unwrap();
+        let len = u32::from_be_bytes(prefix) as usize;
+        if buffer.len() < LENGTH_PREFIX_LEN + len {
             break;
         }
 
-        messages.push(buffer[2..len + 2].to_vec());
-        buffer.drain(..len + 2);
+        messages.push(buffer[LENGTH_PREFIX_LEN..LENGTH_PREFIX_LEN + len].to_vec());
+        buffer.drain(..LENGTH_PREFIX_LEN + len);
     }
 
     Ok(ReadState::Open(messages))
@@ -280,11 +283,12 @@ fn read_messages(stream: &mut TcpStream, buffer: &mut Vec<u8>) -> Result<ReadSta
 
 fn send_message(stream: &mut TcpStream, message: &Value) -> Result<()> {
     let payload = serde_json::to_vec(message)?;
-    let len = u16::try_from(payload.len())
+    let len = u32::try_from(payload.len())
         .with_context(|| format!("message too large: {} bytes", payload.len()))?;
 
-    stream.write_all(&len.to_be_bytes())?;
-    stream.write_all(&payload)?;
+    let mut frame = len.to_be_bytes().to_vec();
+    frame.extend_from_slice(&payload);
+    stream.write_all(&frame)?;
     Ok(())
 }
 
@@ -347,13 +351,53 @@ enum ReadState {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{CliCommand, parse_command};
+    use std::net::{TcpListener, TcpStream};
+
+    use super::{
+        CliCommand, LENGTH_PREFIX_LEN, ReadState, parse_command, read_messages, send_message,
+    };
 
     fn sent_message(line: &str) -> Value {
         match parse_command(line).expect("command should parse") {
             Some(CliCommand::Send(message)) => message,
             _ => panic!("command should send a message"),
         }
+    }
+
+    #[test]
+    fn messages_round_trip_with_a_four_byte_length_prefix() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+
+        let message = json!({ "type": "get_nodes", "content": { "text": "x".repeat(70_000) } });
+        send_message(&mut sender, &message).unwrap();
+
+        // The frame starts with the body length as a 4-byte big-endian integer.
+        let body_len = serde_json::to_vec(&message).unwrap().len() as u32;
+        let mut prefix = [0_u8; LENGTH_PREFIX_LEN];
+        let start = std::time::Instant::now();
+        while receiver.peek(&mut prefix).unwrap_or(0) < LENGTH_PREFIX_LEN {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "no data arrived"
+            );
+        }
+        assert_eq!(prefix, body_len.to_be_bytes());
+
+        let mut buffer = Vec::new();
+        let mut received = Vec::new();
+        let start = std::time::Instant::now();
+        while received.is_empty() && start.elapsed() < std::time::Duration::from_secs(5) {
+            match read_messages(&mut receiver, &mut buffer).unwrap() {
+                ReadState::Open(messages) => received = messages,
+                ReadState::Closed => panic!("connection closed"),
+            }
+        }
+        assert_eq!(received.len(), 1);
+        let body: Value = serde_json::from_slice(&received[0]).unwrap();
+        assert_eq!(body, message);
     }
 
     // These must match the message shapes in src/socket/PROTOCOL.md.

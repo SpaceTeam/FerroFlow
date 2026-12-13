@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::common::clock;
@@ -26,6 +26,11 @@ use crate::{
     },
 };
 
+/// Every message starts with its length as a big-endian `u32`.
+const LENGTH_PREFIX_LEN: usize = 4;
+/// Commands from the webserver are small; a longer message means a broken client or a corrupted
+/// length prefix, and would otherwise make FerroFlow allocate a huge buffer.
+const MAX_INCOMING_MESSAGE_LEN: usize = 1024 * 1024;
 const SOCKET_POLL_PERIOD: Duration = Duration::from_millis(50);
 /// How long telemetry updates are collected before they are sent as one `telemetry_delta`.
 const TELEMETRY_DELTA_INTERVAL: Duration = Duration::from_millis(50);
@@ -221,7 +226,7 @@ fn connected_socket_worker(
         }
 
         while let Some(msg_len) = read_message(stream, &mut msg_buf)? {
-            msg_buf.drain(..2); // remove length prefix
+            msg_buf.drain(..LENGTH_PREFIX_LEN);
             if let Err(error) =
                 handle_command(stream, node_manager, &msg_buf[..msg_len], &mut state)
             {
@@ -444,7 +449,7 @@ fn send_message<T: Serialize>(
     content: T,
 ) -> Result<()> {
     // Build the whole frame (length prefix + JSON) first so it goes out in a single write.
-    let mut frame = vec![0_u8; 2];
+    let mut frame = vec![0_u8; LENGTH_PREFIX_LEN];
     serde_json::to_writer(
         &mut frame,
         &OutgoingMessage {
@@ -452,10 +457,10 @@ fn send_message<T: Serialize>(
             content,
         },
     )?;
-    let payload_len = frame.len() - 2;
-    let len = u16::try_from(payload_len)
+    let payload_len = frame.len() - LENGTH_PREFIX_LEN;
+    let len = u32::try_from(payload_len)
         .with_context(|| format!("socket message too large: {payload_len} bytes"))?;
-    frame[..2].copy_from_slice(&len.to_be_bytes());
+    frame[..LENGTH_PREFIX_LEN].copy_from_slice(&len.to_be_bytes());
 
     stream.write_all(&frame)?;
     Ok(())
@@ -463,12 +468,12 @@ fn send_message<T: Serialize>(
 
 /// Attempts to read a single message from the socket.
 ///
-/// Returns the message length if a complete message (including its 2-byte length prefix) is at
-/// the start of `message_buffer`, `Ok(None)` if no complete message is available yet, and an error
-/// once the peer has closed the connection and no complete message is left.
+/// Returns the message length if a complete message (including its length prefix) is at the start
+/// of `message_buffer`, `Ok(None)` if no complete message is available yet, and an error once the
+/// peer has closed the connection and no complete message is left, or if the message is too long.
 fn read_message(stream: &mut TcpStream, message_buffer: &mut Vec<u8>) -> Result<Option<usize>> {
     // Do we already have a full message in the buffer from a previous read?
-    if let Some(msg_len) = buffer_contains_full_message(message_buffer) {
+    if let Some(msg_len) = complete_message_len(message_buffer)? {
         return Ok(Some(msg_len));
     }
 
@@ -492,7 +497,7 @@ fn read_message(stream: &mut TcpStream, message_buffer: &mut Vec<u8>) -> Result<
     }
 
     // Do we have a full message now?
-    if let Some(msg_len) = buffer_contains_full_message(message_buffer) {
+    if let Some(msg_len) = complete_message_len(message_buffer)? {
         Ok(Some(msg_len))
     } else if peer_closed {
         bail!("webserver closed the connection")
@@ -502,22 +507,20 @@ fn read_message(stream: &mut TcpStream, message_buffer: &mut Vec<u8>) -> Result<
 }
 
 fn message_len_from_buffer(buffer: &[u8]) -> Option<usize> {
-    if buffer.len() < 2 {
-        None
-    } else {
-        Some(u16::from_be_bytes([buffer[0], buffer[1]]) as usize)
-    }
+    let prefix = buffer.get(..LENGTH_PREFIX_LEN)?;
+    Some(u32::from_be_bytes(prefix.try_into().expect("prefix has 4 bytes")) as usize)
 }
 
-fn buffer_contains_full_message(buffer: &[u8]) -> Option<usize> {
-    let len = message_len_from_buffer(buffer);
-    if let Some(len) = len
-        && buffer.len() >= len + 2
-    {
-        Some(len)
-    } else {
-        None
-    }
+/// Returns the length of the message at the start of `buffer` if it has been received completely.
+fn complete_message_len(buffer: &[u8]) -> Result<Option<usize>> {
+    let Some(len) = message_len_from_buffer(buffer) else {
+        return Ok(None);
+    };
+    ensure!(
+        len <= MAX_INCOMING_MESSAGE_LEN,
+        "received a message of {len} bytes, more than the limit of {MAX_INCOMING_MESSAGE_LEN} bytes"
+    );
+    Ok((buffer.len() >= LENGTH_PREFIX_LEN + len).then_some(len))
 }
 
 fn resolve_socket_addr(config: &WebserverSocketConfig) -> Result<SocketAddr> {
@@ -723,7 +726,7 @@ mod tests {
     }
 
     #[test]
-    fn socket_messages_are_prefixed_with_two_byte_big_endian_json_length() {
+    fn socket_messages_are_prefixed_with_four_byte_big_endian_json_length() {
         let (mut client, mut server) = tcp_pair();
 
         send_message(&mut server, "nodes", json!({ "nodes": [] })).expect("message should be sent");
@@ -734,11 +737,63 @@ mod tests {
             .expect("message should be complete");
 
         assert_eq!(message_len_from_buffer(&buffer), Some(len));
-        assert_eq!(buffer[0..2], (len as u16).to_be_bytes());
+        assert_eq!(buffer[0..4], (len as u32).to_be_bytes());
 
         let body: serde_json::Value =
-            serde_json::from_slice(&buffer[2..2 + len]).expect("body should be JSON");
+            serde_json::from_slice(&buffer[LENGTH_PREFIX_LEN..LENGTH_PREFIX_LEN + len])
+                .expect("body should be JSON");
         assert_eq!(body, json!({ "type": "nodes", "content": { "nodes": [] } }));
+    }
+
+    #[test]
+    fn messages_larger_than_64_kib_can_be_sent() {
+        let (mut client, mut server) = tcp_pair();
+        let text = "x".repeat(100_000);
+
+        thread::scope(|scope| {
+            // Sending blocks until the client reads, so it runs on its own thread.
+            scope.spawn(|| send_message(&mut server, "test", &text).expect("send should succeed"));
+
+            let mut buffer = Vec::new();
+            let start = Instant::now();
+            let len = loop {
+                match read_message(&mut client, &mut buffer).expect("read should succeed") {
+                    Some(len) => break len,
+                    None if start.elapsed() < Duration::from_secs(5) => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    None => panic!("message did not arrive"),
+                }
+            };
+            let body: serde_json::Value =
+                serde_json::from_slice(&buffer[LENGTH_PREFIX_LEN..LENGTH_PREFIX_LEN + len])
+                    .expect("body should be JSON");
+            assert_eq!(body["content"].as_str().map(str::len), Some(100_000));
+        });
+    }
+
+    #[test]
+    fn read_message_rejects_oversized_messages() {
+        let (mut client, mut server) = tcp_pair();
+        client.set_nonblocking(false).unwrap();
+        client
+            .write_all(&(MAX_INCOMING_MESSAGE_LEN as u32 + 1).to_be_bytes())
+            .unwrap();
+        configure_stream(&server).unwrap();
+
+        let mut buffer = Vec::new();
+        let start = Instant::now();
+        let error = loop {
+            match read_message(&mut server, &mut buffer) {
+                Err(error) => break error,
+                Ok(None) if start.elapsed() < Duration::from_secs(2) => {}
+                other => panic!("unexpected result: {other:?}"),
+            }
+        };
+        assert!(
+            format!("{error:#}").contains("more than the limit"),
+            "{error:#}"
+        );
     }
 
     #[test]
@@ -1018,7 +1073,7 @@ mod tests {
             message_len = read_message(&mut server, &mut buffer).expect("message should be read");
         }
         let message_len = message_len.expect("message should arrive");
-        buffer.drain(..message_len + 2);
+        buffer.drain(..LENGTH_PREFIX_LEN + message_len);
 
         let error = read_message(&mut server, &mut buffer)
             .expect_err("a closed connection should be reported");
@@ -1219,9 +1274,11 @@ mod tests {
             while delta.is_none() && start.elapsed() < Duration::from_secs(2) {
                 match read_message(&mut client, &mut buffer).unwrap() {
                     Some(len) => {
-                        let message: serde_json::Value =
-                            serde_json::from_slice(&buffer[2..2 + len]).unwrap();
-                        buffer.drain(..len + 2);
+                        let message: serde_json::Value = serde_json::from_slice(
+                            &buffer[LENGTH_PREFIX_LEN..LENGTH_PREFIX_LEN + len],
+                        )
+                        .unwrap();
+                        buffer.drain(..LENGTH_PREFIX_LEN + len);
                         if message["type"] == "telemetry_delta" {
                             delta = Some(message);
                         }
@@ -1276,7 +1333,8 @@ mod tests {
         let len = read_message(stream, &mut buffer)
             .expect("read should succeed")
             .expect("message should be complete");
-        serde_json::from_slice(&buffer[2..2 + len]).expect("body should be JSON")
+        serde_json::from_slice(&buffer[LENGTH_PREFIX_LEN..LENGTH_PREFIX_LEN + len])
+            .expect("body should be JSON")
     }
 
     fn test_mapping() -> Mapping {

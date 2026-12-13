@@ -2,7 +2,7 @@
 
 ## Message Format
 
-Messages are sent over TCP. Each message starts with a 2-byte unsigned big-endian length header, followed by the JSON-encoded message body. A message body can therefore be at most 65535 bytes long.
+Messages are sent over TCP. Each message starts with a 4-byte unsigned big-endian length header (the length of the body in bytes), followed by the JSON-encoded message body. FerroFlow closes the connection if it receives a message body longer than 1 MiB.
 
 Every message body is a JSON object:
 
