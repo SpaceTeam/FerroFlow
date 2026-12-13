@@ -28,7 +28,7 @@ pub fn spawn_logging_worker<'a>(
         PgConnection::establish(&database_url).context("failed to connect to database")?;
     let (tx, rx) = mpsc::channel::<events::Event>();
 
-    let events = vec![EventKind::Shutdown, EventKind::NodeFieldUpdated];
+    let events = vec![EventKind::Shutdown, EventKind::FieldUpdated];
     event_dispatcher.subscribe(tx, events, "Database logging thread");
 
     scope.spawn(move || {
@@ -39,8 +39,8 @@ pub fn spawn_logging_worker<'a>(
 
         loop {
             match rx.recv_timeout(flush_timeout) {
-                Ok(Event::NodeFieldUpdated(log, ..)) => {
-                    batch.push(log);
+                Ok(Event::FieldUpdated(update)) => {
+                    batch.push(FieldLog::from(update.as_ref()));
                     if batch.len() < batch_size_limit {
                         continue;
                     }

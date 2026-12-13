@@ -17,7 +17,8 @@ use crate::{
     config::WebserverSocketConfig,
     events::{self, Event, EventKind},
     nodes::{
-        FieldSelector, FieldValueSnapshot, NodeManager, NodeTelemetrySnapshot, mapping::FieldType,
+        FieldSelector, FieldUpdateSource, FieldValueSnapshot, NodeManager, NodeTelemetrySnapshot,
+        mapping::FieldType,
     },
 };
 
@@ -38,7 +39,7 @@ pub fn spawn_webserver_socket_worker<'a>(
         tx,
         vec![
             EventKind::Shutdown,
-            EventKind::NodeFieldUpdated,
+            EventKind::FieldUpdated,
             EventKind::NodeError,
             EventKind::NodeListUpdated,
         ],
@@ -174,31 +175,28 @@ fn handle_event(
 ) -> Result<()> {
     match event {
         Event::NodeListUpdated => send_nodes_message(stream, node_manager),
-        Event::NodeFieldUpdated(field_log, source, value) => {
-            let node_id = field_log.node_id as u8;
+        Event::FieldUpdated(update) => {
+            let node_id = update.field.key.node_id;
             // Use the sample carried by the event rather than re-reading the cache, which may
             // already hold a newer value.
-            let Some(field) = node_manager.field_value_snapshot_for_sample(
-                node_id,
-                field_log.field_id as u8,
-                field_log.timestamp,
-                value,
-            ) else {
-                return Ok(());
-            };
+            let field = node_manager.field_value_snapshot(
+                &update.field,
+                update.timestamp,
+                update.value.clone(),
+            );
 
-            match source {
-                events::NodeFieldUpdateSource::FieldGetRes => send_message(
+            match update.source {
+                FieldUpdateSource::FieldGetRes => send_message(
                     stream,
                     "field_get_response",
                     FieldValueContent::from_field(node_id, field),
                 ),
-                events::NodeFieldUpdateSource::ParameterSetConfirmation => send_message(
+                FieldUpdateSource::ParameterSetConfirmation => send_message(
                     stream,
                     "parameter_set_confirmation",
                     FieldValueContent::from_field(node_id, field),
                 ),
-                events::NodeFieldUpdateSource::TelemetryUpdate => {
+                FieldUpdateSource::TelemetryUpdate => {
                     let previous_timestamp = *last_telemetry_timestamp;
                     let timestamp = clock::now().as_millisecond();
                     *last_telemetry_timestamp = timestamp;
@@ -829,16 +827,12 @@ mod tests {
         handle_event(
             &mut server,
             &manager,
-            Event::NodeFieldUpdated(
-                crate::db::FieldLog {
-                    timestamp: Timestamp::from_second(50).unwrap(),
-                    node_id: 5,
-                    field_id: 10,
-                    field_name: "pressure_adc".to_string(),
-                    field_value: json!(198),
-                },
-                events::NodeFieldUpdateSource::TelemetryUpdate,
+            field_update(
+                &manager,
+                10,
+                Timestamp::from_second(50).unwrap(),
                 payloads::CanDataValue::UInt16(198),
+                FieldUpdateSource::TelemetryUpdate,
             ),
             &mut last_telemetry_timestamp,
         )
@@ -861,16 +855,12 @@ mod tests {
         handle_event(
             &mut server,
             &manager,
-            Event::NodeFieldUpdated(
-                crate::db::FieldLog {
-                    timestamp: Timestamp::from_second(50).unwrap(),
-                    node_id: 5,
-                    field_id: 20,
-                    field_name: "valve_raw".to_string(),
-                    field_value: json!(100),
-                },
-                events::NodeFieldUpdateSource::ParameterSetConfirmation,
+            field_update(
+                &manager,
+                20,
+                Timestamp::from_second(50).unwrap(),
                 payloads::CanDataValue::UInt8(100),
+                FieldUpdateSource::ParameterSetConfirmation,
             ),
             &mut 0,
         )
@@ -983,6 +973,28 @@ mod tests {
         tx.send(Event::NodeListUpdated).unwrap();
         tx.send(Event::Shutdown).unwrap();
         assert!(!discard_events_until(&rx, Instant::now() + period));
+    }
+
+    /// A field update event for a field of the node registered by `register_test_node`.
+    fn field_update(
+        manager: &NodeManager<'_>,
+        field_id: u8,
+        timestamp: Timestamp,
+        value: payloads::CanDataValue,
+        source: FieldUpdateSource,
+    ) -> Event {
+        let field = manager
+            .field_descriptor(crate::nodes::FieldKey {
+                node_id: 5,
+                field_id,
+            })
+            .expect("field should be registered");
+        Event::FieldUpdated(std::sync::Arc::new(crate::nodes::FieldUpdate {
+            field,
+            timestamp,
+            value,
+            source,
+        }))
     }
 
     fn tcp_pair() -> (TcpStream, TcpStream) {

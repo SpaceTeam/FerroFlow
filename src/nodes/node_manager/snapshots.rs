@@ -1,9 +1,9 @@
 use crate::nodes::mapping::FieldType;
+use crate::nodes::{FieldDescriptor, can_data_value_to_json};
 use anyhow::Result;
 use jiff::Timestamp;
 use liquidcan::payloads::CanDataValue;
 
-use super::super::can_node::CanNode;
 use super::NodeManager;
 
 #[derive(Clone, Debug)]
@@ -106,6 +106,7 @@ impl<'a> NodeManager<'a> {
         self.can_nodes
             .iter()
             .filter_map(|node| {
+                let node_id = *node.key();
                 // `values` also caches parameters (from field get responses); only telemetry
                 // fields belong in a telemetry snapshot.
                 let telemetry = node
@@ -113,13 +114,9 @@ impl<'a> NodeManager<'a> {
                     .iter()
                     .filter(|entry| node.telemetry_fields.contains_key(entry.key()))
                     .filter_map(|entry| {
+                        let field = self.descriptor_from_node(node_id, &node, *entry.key())?;
                         let (timestamp, raw_value) = entry.value().clone();
-                        self.field_value_snapshot_from_sample(
-                            &node,
-                            *entry.key(),
-                            timestamp,
-                            raw_value,
-                        )
+                        Some(self.field_value_snapshot(&field, timestamp, raw_value))
                     })
                     .collect::<Vec<_>>();
 
@@ -128,7 +125,7 @@ impl<'a> NodeManager<'a> {
                 }
 
                 Some(NodeTelemetrySnapshot {
-                    id: *node.key(),
+                    id: node_id,
                     name: node.registration_info.device_name.clone(),
                     telemetry,
                 })
@@ -136,28 +133,16 @@ impl<'a> NodeManager<'a> {
             .collect()
     }
 
+    /// Returns a snapshot of a field's latest cached value.
     pub fn field_value_snapshot_by_id(
         &self,
         node_id: u8,
         field_id: u8,
     ) -> Option<FieldValueSnapshot> {
-        self.can_nodes
-            .get(&node_id)
-            .and_then(|node| self.field_value_snapshot_from_node(&node, field_id))
-    }
-
-    /// Builds a snapshot for the given sample instead of the latest cached value, e.g. for the
-    /// sample carried by a field update event.
-    pub fn field_value_snapshot_for_sample(
-        &self,
-        node_id: u8,
-        field_id: u8,
-        timestamp: Timestamp,
-        raw_value: CanDataValue,
-    ) -> Option<FieldValueSnapshot> {
-        self.can_nodes.get(&node_id).and_then(|node| {
-            self.field_value_snapshot_from_sample(&node, field_id, timestamp, raw_value)
-        })
+        let node = self.can_nodes.get(&node_id)?;
+        let field = self.descriptor_from_node(node_id, &node, field_id)?;
+        let (timestamp, raw_value) = node.values.get(&field_id)?.clone();
+        Some(self.field_value_snapshot(&field, timestamp, raw_value))
     }
 
     pub fn field_value_snapshot_by_mapped_name(
@@ -171,46 +156,19 @@ impl<'a> NodeManager<'a> {
         Ok(self.field_value_snapshot_by_id(key.node_id, key.field_id))
     }
 
-    pub(super) fn can_data_value_to_json(value: CanDataValue) -> serde_json::Value {
-        match value {
-            CanDataValue::Float32(v) => serde_json::json!(v),
-            CanDataValue::Int32(v) => serde_json::json!(v),
-            CanDataValue::Int16(v) => serde_json::json!(v),
-            CanDataValue::Int8(v) => serde_json::json!(v),
-            CanDataValue::UInt32(v) => serde_json::json!(v),
-            CanDataValue::UInt16(v) => serde_json::json!(v),
-            CanDataValue::UInt8(v) => serde_json::json!(v),
-            CanDataValue::Boolean(v) => serde_json::json!(v),
-            CanDataValue::Raw(items) => serde_json::json!(items),
-        }
-    }
-
-    fn field_value_snapshot_from_node(
+    /// Builds the snapshot of one sample of a field.
+    pub fn field_value_snapshot(
         &self,
-        node: &CanNode,
-        field_id: u8,
-    ) -> Option<FieldValueSnapshot> {
-        let (timestamp, raw_value) = node.values.get(&field_id)?.clone();
-        self.field_value_snapshot_from_sample(node, field_id, timestamp, raw_value)
-    }
-
-    fn field_value_snapshot_from_sample(
-        &self,
-        node: &CanNode,
-        field_id: u8,
+        field: &FieldDescriptor,
         timestamp: Timestamp,
         raw_value: CanDataValue,
-    ) -> Option<FieldValueSnapshot> {
-        let node_name = &node.registration_info.device_name;
-        let (field, kind) = match node.telemetry_fields.get(&field_id) {
-            Some(field) => (field, FieldType::Telemetry),
-            None => (node.parameter_fields.get(&field_id)?, FieldType::Parameter),
-        };
-
-        let raw_json = Self::can_data_value_to_json(raw_value.clone());
-        let mapping = self
-            .mapping
-            .get_mapping_for_raw_field_name(node_name, &field.name, kind);
+    ) -> FieldValueSnapshot {
+        let raw_json = can_data_value_to_json(&raw_value);
+        let mapping = self.mapping.get_mapping_for_raw_field_name(
+            &field.node_name,
+            &field.raw_field_name,
+            field.kind,
+        );
 
         let (mapped_name, name, value, unit, logical) = if let Some(mapping) = mapping {
             let mapped = mapping.mapping_entry.mapped_value(&raw_value).ok();
@@ -237,24 +195,24 @@ impl<'a> NodeManager<'a> {
         } else {
             (
                 None,
-                Self::field_name_mapper(node_name, None, &field.name),
+                field.qualified_raw_name(),
                 raw_json.clone(),
                 String::new(),
                 serde_json::Value::Null,
             )
         };
 
-        Some(FieldValueSnapshot {
-            id: field_id,
+        FieldValueSnapshot {
+            id: field.key.field_id,
             timestamp,
-            node_name: node_name.clone(),
+            node_name: field.node_name.clone(),
             name,
-            raw_name: Self::raw_field_name_mapper(node_name, &field.name),
+            raw_name: field.qualified_raw_name(),
             mapped_name,
             raw: raw_json,
             value,
             unit,
             logical,
-        })
+        }
     }
 }

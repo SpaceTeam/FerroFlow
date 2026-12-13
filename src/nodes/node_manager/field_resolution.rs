@@ -1,5 +1,6 @@
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, ensure};
 
+use crate::nodes::can_node::CanNode;
 use crate::nodes::{FieldDescriptor, FieldKey, FieldKind, FieldSelector, NodeManager};
 
 impl NodeManager<'_> {
@@ -73,22 +74,32 @@ impl NodeManager<'_> {
     }
 
     /// Returns the current registered metadata for a field key.
-    pub(super) fn field_descriptor(&self, key: FieldKey) -> Result<FieldDescriptor> {
+    pub fn field_descriptor(&self, key: FieldKey) -> Result<FieldDescriptor> {
         let node = self
             .can_nodes
             .get(&key.node_id)
             .with_context(|| format!("no registered node found with id {}", key.node_id))?;
 
-        let (field, kind) = if let Some(field) = node.telemetry_fields.get(&key.field_id) {
-            (field, FieldKind::Telemetry)
-        } else if let Some(field) = node.parameter_fields.get(&key.field_id) {
-            (field, FieldKind::Parameter)
-        } else {
-            return Err(anyhow!(
-                "no registered field found with id {} in node {}",
-                key.field_id,
-                key.node_id
-            ));
+        self.descriptor_from_node(key.node_id, &node, key.field_id)
+            .with_context(|| {
+                format!(
+                    "no registered field found with id {} in node {}",
+                    key.field_id, key.node_id
+                )
+            })
+    }
+
+    /// Builds a field's metadata from its already looked-up node, or `None` if the node has no
+    /// such field.
+    pub(super) fn descriptor_from_node(
+        &self,
+        node_id: u8,
+        node: &CanNode,
+        field_id: u8,
+    ) -> Option<FieldDescriptor> {
+        let (field, kind) = match node.telemetry_fields.get(&field_id) {
+            Some(field) => (field, FieldKind::Telemetry),
+            None => (node.parameter_fields.get(&field_id)?, FieldKind::Parameter),
         };
 
         let mapped_name = self
@@ -96,8 +107,8 @@ impl NodeManager<'_> {
             .get_mapping_for_raw_field_name(&node.registration_info.device_name, &field.name, kind)
             .map(|mapping| mapping.mapping_entry.name.clone());
 
-        Ok(FieldDescriptor {
-            key,
+        Some(FieldDescriptor {
+            key: FieldKey { node_id, field_id },
             node_name: node.registration_info.device_name.clone(),
             raw_field_name: field.name.clone(),
             mapped_name,

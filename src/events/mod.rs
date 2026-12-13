@@ -1,10 +1,11 @@
 //! Events that are dispatched by one module and listened to by another.
 
 use std::hash::Hash;
-use std::sync::{RwLock, mpsc::Sender};
+use std::sync::{Arc, RwLock, mpsc::Sender};
 
+use crate::nodes::FieldUpdate;
 use crate::sequence::Sequence;
-use liquidcan::{CanMessage, CanMessageId, payloads::CanDataValue};
+use liquidcan::{CanMessage, CanMessageId};
 use socketcan::CanAnyFrame;
 
 #[derive(Clone, Debug)]
@@ -13,7 +14,8 @@ pub enum Event {
         id: CanMessageId,
         message: CanMessage,
     },
-    NodeFieldUpdated(crate::db::FieldLog, NodeFieldUpdateSource, CanDataValue),
+    /// A field's cached value was updated.
+    FieldUpdated(Arc<FieldUpdate>),
     /// A problem with a node that operators should see, e.g. it rejected a parameter write.
     /// `field_id` is set when the problem concerns a single field.
     NodeError {
@@ -41,17 +43,10 @@ pub enum Event {
     AbortSequence,
 }
 
-#[derive(Debug, Copy, Clone)]
-pub enum NodeFieldUpdateSource {
-    FieldGetRes,
-    ParameterSetConfirmation,
-    TelemetryUpdate,
-}
-
 #[derive(Debug, Hash, Eq, PartialEq)]
 pub enum EventKind {
     CanMessageReceived,
-    NodeFieldUpdated,
+    FieldUpdated,
     NodeError,
     NodeListUpdated,
     Shutdown,
@@ -64,7 +59,7 @@ impl From<Event> for EventKind {
     fn from(value: Event) -> Self {
         match value {
             Event::CanMessageReceived { .. } => EventKind::CanMessageReceived,
-            Event::NodeFieldUpdated(..) => EventKind::NodeFieldUpdated,
+            Event::FieldUpdated(_) => EventKind::FieldUpdated,
             Event::NodeError { .. } => EventKind::NodeError,
             Event::NodeListUpdated => EventKind::NodeListUpdated,
             Event::Shutdown => EventKind::Shutdown,

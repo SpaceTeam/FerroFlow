@@ -1,5 +1,6 @@
 use anyhow::{Result, bail};
-use liquidcan::payloads::CanDataType;
+use jiff::Timestamp;
+use liquidcan::payloads::{CanDataType, CanDataValue};
 use serde::Deserialize;
 
 /// Identifies a registered field within the current FerroFlow runtime.
@@ -45,6 +46,52 @@ pub struct FieldDescriptor {
 impl FieldDescriptor {
     pub fn qualified_raw_name(&self) -> String {
         format!("{}:{}", self.node_name, self.raw_field_name)
+    }
+}
+
+/// What caused a field update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FieldUpdateSource {
+    /// A periodic telemetry group update from the node.
+    TelemetryUpdate,
+    /// A node's answer to a field get request.
+    FieldGetRes,
+    /// A node's confirmation of a parameter write.
+    ParameterSetConfirmation,
+}
+
+impl FieldUpdateSource {
+    /// The name used in the database.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FieldUpdateSource::TelemetryUpdate => "telemetry_update",
+            FieldUpdateSource::FieldGetRes => "field_get_response",
+            FieldUpdateSource::ParameterSetConfirmation => "parameter_set_confirmation",
+        }
+    }
+}
+
+/// A new value of a registered field, as it was stored in the cache.
+#[derive(Clone, Debug)]
+pub struct FieldUpdate {
+    pub field: FieldDescriptor,
+    pub timestamp: Timestamp,
+    pub value: CanDataValue,
+    pub source: FieldUpdateSource,
+}
+
+/// Converts a decoded value to JSON for the database and the socket.
+pub fn can_data_value_to_json(value: &CanDataValue) -> serde_json::Value {
+    match value {
+        CanDataValue::Float32(v) => serde_json::json!(v),
+        CanDataValue::Int32(v) => serde_json::json!(v),
+        CanDataValue::Int16(v) => serde_json::json!(v),
+        CanDataValue::Int8(v) => serde_json::json!(v),
+        CanDataValue::UInt32(v) => serde_json::json!(v),
+        CanDataValue::UInt16(v) => serde_json::json!(v),
+        CanDataValue::UInt8(v) => serde_json::json!(v),
+        CanDataValue::Boolean(v) => serde_json::json!(v),
+        CanDataValue::Raw(items) => serde_json::json!(items),
     }
 }
 

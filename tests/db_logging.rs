@@ -5,10 +5,11 @@ use std::{thread, time::Duration};
 
 use diesel::{PgConnection, QueryableByName, RunQueryDsl, prelude::*};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+use ferro_flow::nodes::{FieldDescriptor, FieldKey, FieldKind, FieldUpdate, FieldUpdateSource};
 use ferro_flow::{db, events};
 use jiff::Timestamp;
-use liquidcan::payloads::CanDataValue;
-use serde_json::json;
+use liquidcan::payloads::{CanDataType, CanDataValue};
+use std::sync::Arc;
 use testcontainers::{
     GenericImage, ImageExt,
     core::{IntoContainerPort, WaitFor},
@@ -32,17 +33,22 @@ fn logging_worker_persists_events_to_timescaledb() {
         db::spawn_logging_worker(database_url.clone(), &event_dispatcher, scope)
             .expect("logging worker should start");
 
-        event_dispatcher.dispatch(events::Event::NodeFieldUpdated(
-            db::FieldLog {
-                timestamp: Timestamp::now(),
-                node_id: 3,
-                field_id: 99,
-                field_name: "tank_pressure".into(),
-                field_value: json!(17.4),
+        event_dispatcher.dispatch(events::Event::FieldUpdated(Arc::new(FieldUpdate {
+            field: FieldDescriptor {
+                key: FieldKey {
+                    node_id: 3,
+                    field_id: 99,
+                },
+                node_name: "ECU".into(),
+                raw_field_name: "tank_pressure".into(),
+                mapped_name: None,
+                kind: FieldKind::Telemetry,
+                data_type: CanDataType::Float32,
             },
-            events::NodeFieldUpdateSource::TelemetryUpdate,
-            CanDataValue::Float32(17.4),
-        ));
+            timestamp: Timestamp::now(),
+            value: CanDataValue::Float32(17.4),
+            source: FieldUpdateSource::TelemetryUpdate,
+        })));
 
         event_dispatcher.dispatch(events::Event::Shutdown);
     });

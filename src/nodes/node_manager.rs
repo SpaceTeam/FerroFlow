@@ -5,12 +5,16 @@ mod field_resolution;
 
 pub use snapshots::{FieldValueSnapshot, NodeSnapshot, NodeTelemetrySnapshot};
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use anyhow::anyhow;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use common::clock;
 use dashmap::DashMap;
+use jiff::Timestamp;
 use liquidcan::{
     CanMessage, CanMessageId,
     payloads::{
@@ -22,8 +26,8 @@ use liquidcan::{
 
 use super::can_node::{CanNode, FieldInfo, RegistrationInfo, TelemetryGroupDefinition};
 use crate::nodes::mapping::{LogicalValue, MappedValue, Mapping, can_data_value_to_f64};
-use crate::nodes::{FieldKey, FieldSelector};
-use crate::{common, db::FieldLog, events};
+use crate::nodes::{FieldKey, FieldSelector, FieldUpdate, FieldUpdateSource};
+use crate::{common, events};
 
 /// Manages the CAN nodes connected to FerroFlow.
 ///
@@ -280,28 +284,21 @@ impl<'a> NodeManager<'a> {
             .unpack(field_infos.iter().map(|info| info.data_type))
             .collect::<Vec<_>>();
 
-        for ((&id, field_info), value) in field_ids.iter().zip(field_infos).zip(raw_values) {
+        for (&id, value) in field_ids.iter().zip(raw_values) {
             let value = value.with_context(|| {
                 format!(
                     "failed to unpack value for node {} group {} field {}",
                     node_id, group_id, id
                 )
             })?;
-            node.values.insert(id, (timestamp, value.clone()));
-
-            let telemetry_log = FieldLog {
+            self.apply_field_sample(
+                node_id,
+                &node,
+                id,
                 timestamp,
-                node_id: node_id as i16,
-                field_id: id as i16,
-                field_name: field_info.name.clone(),
-                field_value: Self::can_data_value_to_json(value.clone()),
-            };
-            self.event_dispatcher
-                .dispatch(events::Event::NodeFieldUpdated(
-                    telemetry_log,
-                    events::NodeFieldUpdateSource::TelemetryUpdate,
-                    value,
-                ));
+                value,
+                FieldUpdateSource::TelemetryUpdate,
+            )?;
         }
 
         Ok(())
@@ -336,44 +333,14 @@ impl<'a> NodeManager<'a> {
             ));
         }
 
-        let field_info = node
-            .telemetry_fields
-            .get(&field_id)
-            .or_else(|| node.parameter_fields.get(&field_id))
-            .with_context(|| {
-                format!(
-                    "received field get response for node {} field {} but no field definition exists",
-                    node_id, field_id
-                )
-            })?;
-
-        let field_type = field_info.data_type;
-
-        let value = res.value.convert_from_raw(field_type).with_context(|| {
-            format!(
-                "failed to convert field get response value for node {} field {} from {:?}",
-                node_id, field_id, res.value
-            )
-        })?;
-
-        node.values.insert(field_id, (timestamp, value.clone()));
-
-        let telemetry_log = FieldLog {
+        self.apply_field_sample(
+            node_id,
+            &node,
+            field_id,
             timestamp,
-            node_id: node_id as i16,
-            field_id: field_id as i16,
-            field_name: field_info.name.clone(),
-            field_value: Self::can_data_value_to_json(value.clone()),
-        };
-
-        self.event_dispatcher
-            .dispatch(events::Event::NodeFieldUpdated(
-                telemetry_log,
-                events::NodeFieldUpdateSource::FieldGetRes,
-                value,
-            ));
-
-        Ok(())
+            res.value,
+            FieldUpdateSource::FieldGetRes,
+        )
     }
 
     /// Handles a node's answer to a `ParameterSetReq`.
@@ -414,39 +381,65 @@ impl<'a> NodeManager<'a> {
             }
         }
 
-        let parameter_info = node.parameter_fields.get(&parameter_id).with_context(|| {
-            format!(
-                "received parameter set confirmation for node {} parameter {} but no parameter definition exists",
-                node_id, parameter_id
-            )
-        })?;
+        ensure!(
+            node.parameter_fields.contains_key(&parameter_id),
+            "received parameter set confirmation for node {} parameter {} but no parameter definition exists",
+            node_id,
+            parameter_id
+        );
 
-        let value = confirmation
-            .value
-            .convert_from_raw(parameter_info.data_type)
+        self.apply_field_sample(
+            node_id,
+            &node,
+            parameter_id,
+            timestamp,
+            confirmation.value,
+            FieldUpdateSource::ParameterSetConfirmation,
+        )
+    }
+
+    /// Stores a new value of a registered field in the cache and emits a `FieldUpdated` event.
+    ///
+    /// This is the only place where field values enter the cache. `value` may still be undecoded
+    /// bytes (as in field get responses and parameter confirmations); it is then decoded with the
+    /// field's registered data type, so the cache never holds `CanDataValue::Raw`.
+    fn apply_field_sample(
+        &self,
+        node_id: u8,
+        node: &CanNode,
+        field_id: u8,
+        timestamp: Timestamp,
+        value: CanDataValue,
+        source: FieldUpdateSource,
+    ) -> Result<()> {
+        let field = self
+            .descriptor_from_node(node_id, node, field_id)
             .with_context(|| {
                 format!(
-                    "failed to convert parameter set confirmation value for node {} parameter {} from {:?}",
-                    node_id, parameter_id, confirmation.value
+                    "received a value for node {node_id} field {field_id} but no field definition exists"
                 )
             })?;
 
-        node.values.insert(parameter_id, (timestamp, value.clone()));
-
-        let log = FieldLog {
-            timestamp,
-            node_id: node_id as i16,
-            field_id: parameter_id as i16,
-            field_name: parameter_info.name.clone(),
-            field_value: Self::can_data_value_to_json(value.clone()),
+        let value = if matches!(value, CanDataValue::Raw(_)) {
+            value.convert_from_raw(field.data_type).with_context(|| {
+                format!(
+                    "failed to decode value for {} from {:?}",
+                    field.qualified_raw_name(),
+                    value
+                )
+            })?
+        } else {
+            value
         };
 
+        node.values.insert(field_id, (timestamp, value.clone()));
         self.event_dispatcher
-            .dispatch(events::Event::NodeFieldUpdated(
-                log,
-                events::NodeFieldUpdateSource::ParameterSetConfirmation,
+            .dispatch(events::Event::FieldUpdated(Arc::new(FieldUpdate {
+                field,
+                timestamp,
                 value,
-            ));
+                source,
+            })));
 
         Ok(())
     }
@@ -1051,7 +1044,7 @@ raw_field = "valve_raw"
         let (tx, rx) = mpsc::channel();
         dispatcher.subscribe(
             tx,
-            vec![EventKind::NodeFieldUpdated, EventKind::NodeError],
+            vec![EventKind::FieldUpdated, EventKind::NodeError],
             "test-listener",
         );
         let manager = NodeManager::new(&dispatcher, test_mapping());
@@ -1097,7 +1090,7 @@ raw_field = "valve_raw"
             let (tx, rx) = mpsc::channel();
             dispatcher.subscribe(
                 tx,
-                vec![EventKind::NodeFieldUpdated, EventKind::NodeError],
+                vec![EventKind::FieldUpdated, EventKind::NodeError],
                 "test-listener",
             );
             let manager = NodeManager::new(&dispatcher, test_mapping());
@@ -1121,13 +1114,16 @@ raw_field = "valve_raw"
                 Some(CanDataValue::UInt8(42))
             );
             match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
-                Event::NodeFieldUpdated(
-                    log,
-                    events::NodeFieldUpdateSource::ParameterSetConfirmation,
-                    value,
-                ) => {
-                    assert_eq!((log.node_id, log.field_id), (5, 20));
-                    assert_eq!(value, CanDataValue::UInt8(42));
+                Event::FieldUpdated(update) => {
+                    assert_eq!(update.source, FieldUpdateSource::ParameterSetConfirmation);
+                    assert_eq!(
+                        update.field.key,
+                        FieldKey {
+                            node_id: 5,
+                            field_id: 20,
+                        }
+                    );
+                    assert_eq!(update.value, CanDataValue::UInt8(42));
                 }
                 other => panic!("unexpected event for {status:?}: {other:?}"),
             }
@@ -1144,7 +1140,7 @@ raw_field = "valve_raw"
             let (tx, rx) = mpsc::channel();
             dispatcher.subscribe(
                 tx,
-                vec![EventKind::NodeFieldUpdated, EventKind::NodeError],
+                vec![EventKind::FieldUpdated, EventKind::NodeError],
                 "test-listener",
             );
             let manager = NodeManager::new(&dispatcher, test_mapping());
@@ -1409,11 +1405,7 @@ raw_field = "valve_raw"
 
         let dispatcher = EventDispatcher::new();
         let (tx, rx) = mpsc::channel();
-        dispatcher.subscribe(
-            tx,
-            vec![EventKind::NodeFieldUpdated],
-            "test-node-field-updated",
-        );
+        dispatcher.subscribe(tx, vec![EventKind::FieldUpdated], "test-field-updated");
 
         let manager = NodeManager::new(&dispatcher, Mapping::default());
         insert_two_field_test_node(&manager);
@@ -1450,24 +1442,25 @@ raw_field = "valve_raw"
         let evt1 = rx.recv_timeout(Duration::from_millis(200)).unwrap();
         let evt2 = rx.recv_timeout(Duration::from_millis(200)).unwrap();
 
-        let mut logs = vec![];
+        let mut updates = vec![];
         for evt in [evt1, evt2] {
             match evt {
-                Event::NodeFieldUpdated(log, ..) => logs.push(log),
+                Event::FieldUpdated(update) => updates.push(update),
                 other => panic!("unexpected event: {other:?}"),
             }
         }
-        logs.sort_by_key(|l| l.field_id);
+        updates.sort_by_key(|update| update.field.key.field_id);
 
-        assert_eq!(logs[0].node_id, 5);
-        assert_eq!(logs[0].field_id, 10);
-        assert_eq!(logs[0].field_name, "a");
-        assert_eq!(logs[0].field_value, serde_json::json!(0x1234u16));
+        assert_eq!(updates[0].field.key.node_id, 5);
+        assert_eq!(updates[0].field.key.field_id, 10);
+        assert_eq!(updates[0].field.raw_field_name, "a");
+        assert_eq!(updates[0].value, CanDataValue::UInt16(0x1234));
+        assert_eq!(updates[0].source, FieldUpdateSource::TelemetryUpdate);
 
-        assert_eq!(logs[1].node_id, 5);
-        assert_eq!(logs[1].field_id, 11);
-        assert_eq!(logs[1].field_name, "b");
-        assert_eq!(logs[1].field_value, serde_json::json!(0x89ABCDEFu32));
+        assert_eq!(updates[1].field.key.node_id, 5);
+        assert_eq!(updates[1].field.key.field_id, 11);
+        assert_eq!(updates[1].field.raw_field_name, "b");
+        assert_eq!(updates[1].value, CanDataValue::UInt32(0x89ABCDEF));
     }
 
     #[test]
