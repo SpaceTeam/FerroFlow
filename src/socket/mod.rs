@@ -39,6 +39,7 @@ pub fn spawn_webserver_socket_worker<'a>(
         vec![
             EventKind::Shutdown,
             EventKind::NodeFieldUpdated,
+            EventKind::NodeError,
             EventKind::NodeListUpdated,
         ],
         "Webserver socket thread",
@@ -187,14 +188,16 @@ fn handle_event(
             };
 
             match source {
-                events::NodeFieldUpdateSource::FieldGetRes => {
-                    let response = FieldGetResponseContent::from_field(node_id, field);
-                    send_message(stream, "field_get_response", response)
-                }
-                events::NodeFieldUpdateSource::ParameterSetConfirmation => {
-                    // TODO
-                    Ok(())
-                }
+                events::NodeFieldUpdateSource::FieldGetRes => send_message(
+                    stream,
+                    "field_get_response",
+                    FieldValueContent::from_field(node_id, field),
+                ),
+                events::NodeFieldUpdateSource::ParameterSetConfirmation => send_message(
+                    stream,
+                    "parameter_set_confirmation",
+                    FieldValueContent::from_field(node_id, field),
+                ),
                 events::NodeFieldUpdateSource::TelemetryUpdate => {
                     let previous_timestamp = *last_telemetry_timestamp;
                     let timestamp = clock::now().as_millisecond();
@@ -217,6 +220,7 @@ fn handle_event(
                 }
             }
         }
+        Event::NodeError { message, .. } => send_error_message(stream, message),
         _ => Ok(()),
     }
 }
@@ -535,8 +539,9 @@ struct FieldContent {
     kind: &'static str,
 }
 
+/// A single field value, as sent in `field_get_response` and `parameter_set_confirmation`.
 #[derive(Serialize)]
-struct FieldGetResponseContent {
+struct FieldValueContent {
     node_id: u8,
     node_name: String,
     raw_name: String,
@@ -548,7 +553,7 @@ struct FieldGetResponseContent {
     logical: serde_json::Value,
 }
 
-impl FieldGetResponseContent {
+impl FieldValueContent {
     fn from_field(node_id: u8, field: FieldValueSnapshot) -> Self {
         Self {
             node_id,
@@ -844,6 +849,69 @@ mod tests {
         let field = &message["content"]["nodes"][0]["telemetry"][0];
         assert_eq!(field["raw"], 198);
         assert_eq!(field["timestamp"], 50_000);
+    }
+
+    #[test]
+    fn parameter_set_confirmation_is_sent_to_the_webserver() {
+        let (mut client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+
+        handle_event(
+            &mut server,
+            &manager,
+            Event::NodeFieldUpdated(
+                crate::db::FieldLog {
+                    timestamp: Timestamp::from_second(50).unwrap(),
+                    node_id: 5,
+                    field_id: 20,
+                    field_name: "valve_raw".to_string(),
+                    field_value: json!(100),
+                },
+                events::NodeFieldUpdateSource::ParameterSetConfirmation,
+                payloads::CanDataValue::UInt8(100),
+            ),
+            &mut 0,
+        )
+        .expect("confirmation should be sent");
+
+        let message = read_json_message(&mut client);
+        assert_eq!(message["type"], "parameter_set_confirmation");
+        assert_eq!(message["content"]["name"], "valve_opening");
+        assert_eq!(message["content"]["raw_name"], "ECU:valve_raw");
+        assert_eq!(message["content"]["raw"], 100);
+        assert_eq!(message["content"]["value"], 60.0);
+    }
+
+    #[test]
+    fn node_errors_are_sent_as_errors() {
+        let (mut client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+
+        handle_event(
+            &mut server,
+            &manager,
+            Event::NodeError {
+                node_id: 5,
+                field_id: Some(20),
+                message: "node rejected setting parameter ECU:valve_raw: ParameterLocked"
+                    .to_string(),
+            },
+            &mut 0,
+        )
+        .expect("error should be sent");
+
+        assert_eq!(
+            read_json_message(&mut client),
+            json!({
+                "type": "error",
+                "content": {
+                    "message": "node rejected setting parameter ECU:valve_raw: ParameterLocked"
+                }
+            })
+        );
     }
 
     #[test]

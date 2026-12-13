@@ -62,7 +62,7 @@ telemetry and telemetry_delta contain only fields registered as telemetry.
 | TelemetryGroupUpdate                | Yes                  | Yes                 | Yes                     | Yes       |                        |                                                                                                                                                                  
 | Successful FieldGetRes              | Yes                  | Yes                 | No; send field response | Yes       |                        |                                                                                                                                            
 | Failed FieldGetRes                  | No                   | No                  | No; send error          | No        | Yes (Console + Socket) |                                                                                                                                        
-| Successful ParameterSetConfirmation | Yes                  | Yes                 | No telemetry delta      | Yes       |                        |                                                                                                                                    
+| Successful ParameterSetConfirmation | Yes                  | Yes                 | No; send confirmation   | Yes       |                        |                                                                                                                                    
 | Failed ParameterSetConfirmation     | No                   | No                  | No; send error          | No        | Yes (Console + Socket) |
 
 

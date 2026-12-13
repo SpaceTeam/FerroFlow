@@ -14,8 +14,9 @@ use dashmap::DashMap;
 use liquidcan::{
     CanMessage, CanMessageId,
     payloads::{
-        CanDataValue, FieldGetResPayload, FieldRegistrationPayload, HeartbeatPayload,
-        NodeInfoResPayload, TelemetryGroupDefinitionPayload, TelemetryGroupUpdatePayload,
+        CanDataValue, FieldGetResPayload, FieldRegistrationPayload, FieldStatus, HeartbeatPayload,
+        NodeInfoResPayload, ParameterSetConfirmationPayload, ParameterSetStatus,
+        TelemetryGroupDefinitionPayload, TelemetryGroupUpdatePayload,
     },
 };
 
@@ -78,6 +79,9 @@ impl<'a> NodeManager<'a> {
                 self.handle_telemetry_group_update(message_id, payload)
             }
             CanMessage::FieldGetRes { payload } => self.handle_field_get_res(message_id, payload),
+            CanMessage::ParameterSetConfirmation { payload } => {
+                self.handle_parameter_set_confirmation(message_id, payload)
+            }
             CanMessage::HeartbeatRes { payload } => self.handle_heartbeat_res(message_id, payload),
             _ => bail!(
                 "received unsupported CAN message from node {}: {:?}",
@@ -288,6 +292,18 @@ impl<'a> NodeManager<'a> {
         })?;
 
         let field_id = res.field_id;
+        if res.field_status != FieldStatus::Ok {
+            return Err(self.report_node_error(
+                node_id,
+                Some(field_id),
+                format!(
+                    "node could not return field {}: {:?}",
+                    Self::describe_field(&node, field_id),
+                    res.field_status
+                ),
+            ));
+        }
+
         let field_info = node
             .telemetry_fields
             .get(&field_id)
@@ -326,6 +342,111 @@ impl<'a> NodeManager<'a> {
             ));
 
         Ok(())
+    }
+
+    /// Handles a node's answer to a `ParameterSetReq`.
+    ///
+    /// On success, the confirmed value becomes the parameter's cached value. A rejected write does
+    /// not touch the cache and is reported as a failure.
+    pub fn handle_parameter_set_confirmation(
+        &self,
+        can_msg_id: CanMessageId,
+        confirmation: ParameterSetConfirmationPayload,
+    ) -> Result<()> {
+        let timestamp = clock::now();
+
+        let node_id = can_msg_id.sender_id();
+
+        let node = self.can_nodes.get(&node_id).with_context(|| {
+            format!(
+                "received parameter set confirmation for node {} but it is not registered",
+                node_id
+            )
+        })?;
+
+        let parameter_id = confirmation.parameter_id;
+        match confirmation.status {
+            // With NodeToNodeModification, another node changed the parameter; the value is
+            // still the parameter's current value.
+            ParameterSetStatus::Success | ParameterSetStatus::NodeToNodeModification => {}
+            ParameterSetStatus::InvalidParameterID | ParameterSetStatus::ParameterLocked => {
+                return Err(self.report_node_error(
+                    node_id,
+                    Some(parameter_id),
+                    format!(
+                        "node rejected setting parameter {}: {:?}",
+                        Self::describe_field(&node, parameter_id),
+                        confirmation.status
+                    ),
+                ));
+            }
+        }
+
+        let parameter_info = node.parameter_fields.get(&parameter_id).with_context(|| {
+            format!(
+                "received parameter set confirmation for node {} parameter {} but no parameter definition exists",
+                node_id, parameter_id
+            )
+        })?;
+
+        let value = confirmation
+            .value
+            .convert_from_raw(parameter_info.data_type)
+            .with_context(|| {
+                format!(
+                    "failed to convert parameter set confirmation value for node {} parameter {} from {:?}",
+                    node_id, parameter_id, confirmation.value
+                )
+            })?;
+
+        node.values.insert(parameter_id, (timestamp, value.clone()));
+
+        let log = FieldLog {
+            timestamp,
+            node_id: node_id as i16,
+            field_id: parameter_id as i16,
+            field_name: parameter_info.name.clone(),
+            field_value: Self::can_data_value_to_json(value.clone()),
+        };
+
+        self.event_dispatcher
+            .dispatch(events::Event::NodeFieldUpdated(
+                log,
+                events::NodeFieldUpdateSource::ParameterSetConfirmation,
+                value,
+            ));
+
+        Ok(())
+    }
+
+    /// Reports a problem with a node to the webserver and returns it as an error, so the CAN
+    /// message handler also logs it to the console.
+    fn report_node_error(
+        &self,
+        node_id: u8,
+        field_id: Option<u8>,
+        message: String,
+    ) -> anyhow::Error {
+        self.event_dispatcher.dispatch(events::Event::NodeError {
+            node_id,
+            field_id,
+            message: message.clone(),
+        });
+        anyhow!(message)
+    }
+
+    /// Describes a field for error messages: `node:field` if the field is registered, otherwise
+    /// the node name and the field ID.
+    fn describe_field(node: &CanNode, field_id: u8) -> String {
+        let node_name = &node.registration_info.device_name;
+        match node
+            .telemetry_fields
+            .get(&field_id)
+            .or_else(|| node.parameter_fields.get(&field_id))
+        {
+            Some(field) => Self::raw_field_name_mapper(node_name, &field.name),
+            None => format!("{node_name} field {field_id}"),
+        }
     }
 
     pub fn handle_heartbeat_res(
@@ -808,6 +929,141 @@ value = { slope = 2.0, offset = 0.0 }
     }
 
     #[test]
+    fn failed_field_get_response_reports_error_and_keeps_cached_value() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(
+            tx,
+            vec![EventKind::NodeFieldUpdated, EventKind::NodeError],
+            "test-listener",
+        );
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        insert_test_node(&manager);
+
+        let error = manager
+            .handle_can_message_from_node(
+                message_from_node(5),
+                CanMessage::FieldGetRes {
+                    payload: FieldGetResPayload {
+                        field_id: 10,
+                        field_status: FieldStatus::NotFound,
+                        value: CanDataValue::Raw(vec![0, 0]),
+                    },
+                },
+            )
+            .expect_err("a failed field get response should be an error");
+        assert!(format!("{error:#}").contains("ECU:pressure_adc"));
+
+        assert_eq!(
+            manager.try_get_raw_value("ECU:pressure_adc").unwrap(),
+            Some(CanDataValue::UInt16(198)),
+            "the cached value must not change"
+        );
+        match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+            Event::NodeError {
+                node_id: 5,
+                field_id: Some(10),
+                message,
+            } => assert!(message.contains("NotFound")),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "no field update should be emitted");
+    }
+
+    #[test]
+    fn parameter_set_confirmation_updates_cached_value() {
+        for status in [
+            ParameterSetStatus::Success,
+            ParameterSetStatus::NodeToNodeModification,
+        ] {
+            let dispatcher = EventDispatcher::new();
+            let (tx, rx) = mpsc::channel();
+            dispatcher.subscribe(
+                tx,
+                vec![EventKind::NodeFieldUpdated, EventKind::NodeError],
+                "test-listener",
+            );
+            let manager = NodeManager::new(&dispatcher, test_mapping());
+            insert_test_node(&manager);
+
+            manager
+                .handle_can_message_from_node(
+                    message_from_node(5),
+                    CanMessage::ParameterSetConfirmation {
+                        payload: ParameterSetConfirmationPayload {
+                            parameter_id: 20,
+                            status,
+                            value: CanDataValue::Raw(vec![42]),
+                        },
+                    },
+                )
+                .expect("confirmation should be handled");
+
+            assert_eq!(
+                manager.try_get_raw_value("ECU:valve_raw").unwrap(),
+                Some(CanDataValue::UInt8(42))
+            );
+            match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+                Event::NodeFieldUpdated(
+                    log,
+                    events::NodeFieldUpdateSource::ParameterSetConfirmation,
+                    value,
+                ) => {
+                    assert_eq!((log.node_id, log.field_id), (5, 20));
+                    assert_eq!(value, CanDataValue::UInt8(42));
+                }
+                other => panic!("unexpected event for {status:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_parameter_set_reports_error_and_keeps_cached_value() {
+        for (status, parameter_id, field_description) in [
+            (ParameterSetStatus::ParameterLocked, 20, "ECU:valve_raw"),
+            (ParameterSetStatus::InvalidParameterID, 99, "ECU field 99"),
+        ] {
+            let dispatcher = EventDispatcher::new();
+            let (tx, rx) = mpsc::channel();
+            dispatcher.subscribe(
+                tx,
+                vec![EventKind::NodeFieldUpdated, EventKind::NodeError],
+                "test-listener",
+            );
+            let manager = NodeManager::new(&dispatcher, test_mapping());
+            insert_test_node(&manager);
+
+            manager
+                .handle_can_message_from_node(
+                    message_from_node(5),
+                    CanMessage::ParameterSetConfirmation {
+                        payload: ParameterSetConfirmationPayload {
+                            parameter_id,
+                            status,
+                            value: CanDataValue::Raw(vec![42]),
+                        },
+                    },
+                )
+                .expect_err("a rejected write should be an error");
+
+            assert_eq!(manager.try_get_raw_value("ECU:valve_raw").unwrap(), None);
+            match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+                Event::NodeError {
+                    node_id: 5,
+                    field_id,
+                    message,
+                } => {
+                    assert_eq!(field_id, Some(parameter_id));
+                    assert!(message.contains(field_description), "{message}");
+                    assert!(message.contains(&format!("{status:?}")), "{message}");
+                }
+                other => panic!("unexpected event for {status:?}: {other:?}"),
+            }
+            assert!(rx.try_recv().is_err(), "no field update should be emitted");
+        }
+    }
+
+    #[test]
     fn writes_mapped_parameter_values_as_raw_can_values() {
         let dispatcher = EventDispatcher::new();
         let (tx, rx) = mpsc::channel();
@@ -1168,6 +1424,12 @@ raw_field = "pump_enable_raw"
 "##,
         )
         .expect("mapping should parse")
+    }
+
+    fn message_from_node(node_id: u8) -> CanMessageId {
+        CanMessageId::new()
+            .with_sender_id(node_id)
+            .with_receiver_id(liquidcan::NODE_ID_SERVER)
     }
 
     fn field_selector(name: &str) -> FieldSelector {

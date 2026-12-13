@@ -196,9 +196,30 @@ The naming rules for unmapped fields are the same as for `telemetry`.
 }
 ```
 
+### ParameterSetConfirmation
+
+Sent when a node confirms a parameter write, whether requested with `set_parameter` or by FerroFlow itself (e.g. by a sequence). Also sent when a node reports that another node changed one of its parameters. The content is the parameter's new value, in the same format as `field_get_response`.
+
+```json
+{
+    "type": "parameter_set_confirmation",
+    "content": {
+        "node_id": 5,
+        "node_name": "ECU",
+        "raw_name": "ECU:valve_raw",
+        "mapped_name": "valve_opening",
+        "name": "valve_opening",
+        "raw": 100,
+        "value": 60.0,
+        "unit": "%",
+        "logical": null
+    }
+}
+```
+
 ### Error
 
-Sent when a command could not be processed, for example because it is malformed or references an unknown field.
+Sent when a command could not be processed, for example because it is malformed or references an unknown field. Also sent when a node rejects a parameter write or cannot return a requested field.
 
 ```json
 {
@@ -214,6 +235,7 @@ Sent when a command could not be processed, for example because it is malformed 
 ### SetParameter
 
 Sets a parameter value. With `"value_type": "mapped"`, FerroFlow inverse-applies the mapping before sending the raw CAN value. With `"value_type": "raw"`, FerroFlow converts the JSON value directly to the registered CAN data type.
+The node's answer arrives asynchronously as a `parameter_set_confirmation` message, or as an `error` message if the node rejects the write.
 
 ```json
 {

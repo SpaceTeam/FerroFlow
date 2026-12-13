@@ -14,6 +14,13 @@ pub enum Event {
         message: CanMessage,
     },
     NodeFieldUpdated(crate::db::FieldLog, NodeFieldUpdateSource, CanDataValue),
+    /// A problem with a node that operators should see, e.g. it rejected a parameter write.
+    /// `field_id` is set when the problem concerns a single field.
+    NodeError {
+        node_id: u8,
+        field_id: Option<u8>,
+        message: String,
+    },
     NodeListUpdated,
     Shutdown,
     #[allow(unused)]
@@ -45,6 +52,7 @@ pub enum NodeFieldUpdateSource {
 pub enum EventKind {
     CanMessageReceived,
     NodeFieldUpdated,
+    NodeError,
     NodeListUpdated,
     Shutdown,
     SendCanMessage,
@@ -57,6 +65,7 @@ impl From<Event> for EventKind {
         match value {
             Event::CanMessageReceived { .. } => EventKind::CanMessageReceived,
             Event::NodeFieldUpdated(..) => EventKind::NodeFieldUpdated,
+            Event::NodeError { .. } => EventKind::NodeError,
             Event::NodeListUpdated => EventKind::NodeListUpdated,
             Event::Shutdown => EventKind::Shutdown,
             Event::SendCanMessage { .. } => EventKind::SendCanMessage,
