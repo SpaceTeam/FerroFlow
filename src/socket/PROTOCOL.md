@@ -108,8 +108,8 @@ If a field has no mapping, `name` equals `raw_name`, `mapped_name` is `null`, `v
 
 ### TelemetryDelta
 
-Sent when a telemetry value changes. Contains values that changed since the previous `telemetry` or `telemetry_delta` message sent on the connection.
-`prev_timestamp` is the `timestamp` of that previous message.
+Sent while telemetry values change, at most once every 50 ms. Contains the latest value of each field that changed since the previous `telemetry` or `telemetry_delta` message sent on the connection; intermediate values within that interval are not sent (the database still stores every value).
+`prev_timestamp` is the `timestamp` of that previous message. It is informational only, not meant for detecting missed messages.
 
 ```json
 {

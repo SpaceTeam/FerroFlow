@@ -116,7 +116,7 @@ impl<'a> NodeManager<'a> {
                     .filter_map(|entry| {
                         let field = self.descriptor_from_node(node_id, &node, *entry.key())?;
                         let (timestamp, raw_value) = entry.value().clone();
-                        Some(self.field_value_snapshot(&field, timestamp, raw_value))
+                        Some(self.field_value_snapshot(&field, timestamp, &raw_value))
                     })
                     .collect::<Vec<_>>();
 
@@ -142,7 +142,7 @@ impl<'a> NodeManager<'a> {
         let node = self.can_nodes.get(&node_id)?;
         let field = self.descriptor_from_node(node_id, &node, field_id)?;
         let (timestamp, raw_value) = node.values.get(&field_id)?.clone();
-        Some(self.field_value_snapshot(&field, timestamp, raw_value))
+        Some(self.field_value_snapshot(&field, timestamp, &raw_value))
     }
 
     pub fn field_value_snapshot_by_mapped_name(
@@ -161,9 +161,9 @@ impl<'a> NodeManager<'a> {
         &self,
         field: &FieldDescriptor,
         timestamp: Timestamp,
-        raw_value: CanDataValue,
+        raw_value: &CanDataValue,
     ) -> FieldValueSnapshot {
-        let raw_json = can_data_value_to_json(&raw_value);
+        let raw_json = can_data_value_to_json(raw_value);
         let mapping = self.mapping.get_mapping_for_raw_field_name(
             &field.node_name,
             &field.raw_field_name,
@@ -171,7 +171,7 @@ impl<'a> NodeManager<'a> {
         );
 
         let (mapped_name, name, value, unit, logical) = if let Some(mapping) = mapping {
-            let mapped = mapping.mapping_entry.mapped_value(&raw_value).ok();
+            let mapped = mapping.mapping_entry.mapped_value(raw_value).ok();
             let value = mapped
                 .as_ref()
                 .map(|mapped| serde_json::json!(mapped.value))

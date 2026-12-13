@@ -1,9 +1,13 @@
 //! Code for managing socket connections to the frontend.
 
 use std::{
+    collections::HashMap,
     io::{ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream, ToSocketAddrs},
-    sync::mpsc::{self, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, TryRecvError},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -17,12 +21,14 @@ use crate::{
     config::WebserverSocketConfig,
     events::{self, Event, EventKind},
     nodes::{
-        FieldSelector, FieldUpdateSource, FieldValueSnapshot, NodeManager, NodeTelemetrySnapshot,
-        mapping::FieldType,
+        FieldKey, FieldSelector, FieldUpdate, FieldUpdateSource, FieldValueSnapshot, NodeManager,
+        NodeTelemetrySnapshot, mapping::FieldType,
     },
 };
 
 const SOCKET_POLL_PERIOD: Duration = Duration::from_millis(50);
+/// How long telemetry updates are collected before they are sent as one `telemetry_delta`.
+const TELEMETRY_DELTA_INTERVAL: Duration = Duration::from_millis(50);
 /// How long a read waits for incoming data before the worker goes back to handling events.
 const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(1);
 /// A webserver that doesn't accept any data for this long is treated as gone.
@@ -113,6 +119,63 @@ fn discard_events_until(rx: &mpsc::Receiver<events::Event>, deadline: Instant) -
     }
 }
 
+/// State of one webserver connection.
+struct ConnectionState {
+    /// The `timestamp` of the last `telemetry` or `telemetry_delta` message sent, reported as the
+    /// next delta's `prev_timestamp`.
+    last_telemetry_timestamp: i64,
+    deltas: TelemetryDeltaBuffer,
+}
+
+impl ConnectionState {
+    fn new(last_telemetry_timestamp: i64) -> Self {
+        Self {
+            last_telemetry_timestamp,
+            deltas: TelemetryDeltaBuffer::default(),
+        }
+    }
+}
+
+/// Telemetry updates waiting to be sent as one `telemetry_delta`. Only the latest update per field
+/// is kept; the database gets every update separately.
+#[derive(Default)]
+struct TelemetryDeltaBuffer {
+    pending: HashMap<FieldKey, Arc<FieldUpdate>>,
+    /// Set when the first update arrives and not moved by later ones, so constant traffic can't
+    /// postpone a flush.
+    flush_at: Option<Instant>,
+}
+
+impl TelemetryDeltaBuffer {
+    fn push(&mut self, update: Arc<FieldUpdate>, now: Instant) {
+        self.flush_at.get_or_insert(now + TELEMETRY_DELTA_INTERVAL);
+        self.pending.insert(update.field.key, update);
+    }
+
+    /// How long until the pending updates are due, or `None` if nothing is pending.
+    fn time_until_flush(&self, now: Instant) -> Option<Duration> {
+        self.flush_at
+            .map(|flush_at| flush_at.saturating_duration_since(now))
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.flush_at.is_some_and(|flush_at| now >= flush_at)
+    }
+
+    /// Removes and returns the pending updates, ordered by node and field ID.
+    fn take(&mut self) -> Vec<Arc<FieldUpdate>> {
+        self.flush_at = None;
+        let mut updates: Vec<_> = self.pending.drain().map(|(_, update)| update).collect();
+        updates.sort_by_key(|update| (update.field.key.node_id, update.field.key.field_id));
+        updates
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.flush_at = None;
+    }
+}
+
 /// Runs one connection until shutdown (`Ok`) or until the connection fails or is closed (`Err`).
 fn connected_socket_worker(
     stream: &mut TcpStream,
@@ -126,16 +189,20 @@ fn connected_socket_worker(
         return Ok(());
     }
 
-    let mut last_telemetry_timestamp = clock::now().as_millisecond();
+    let mut state = ConnectionState::new(clock::now().as_millisecond());
     send_nodes_message(stream, node_manager)?;
-    send_telemetry_message(stream, node_manager, last_telemetry_timestamp)?;
+    send_telemetry_message(stream, node_manager, state.last_telemetry_timestamp)?;
 
     loop {
-        match rx.recv_timeout(SOCKET_POLL_PERIOD) {
+        let wait = state
+            .deltas
+            .time_until_flush(Instant::now())
+            .map_or(SOCKET_POLL_PERIOD, |until_flush| {
+                until_flush.min(SOCKET_POLL_PERIOD)
+            });
+        match rx.recv_timeout(wait) {
             Ok(Event::Shutdown) => return Ok(()),
-            Ok(event) => {
-                handle_event(stream, node_manager, event, &mut last_telemetry_timestamp)?;
-            }
+            Ok(event) => handle_event(stream, node_manager, event, &mut state)?,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
@@ -143,22 +210,21 @@ fn connected_socket_worker(
         loop {
             match rx.try_recv() {
                 Ok(Event::Shutdown) => return Ok(()),
-                Ok(event) => {
-                    handle_event(stream, node_manager, event, &mut last_telemetry_timestamp)?;
-                }
+                Ok(event) => handle_event(stream, node_manager, event, &mut state)?,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
         }
 
+        if state.deltas.is_due(Instant::now()) {
+            send_telemetry_delta(stream, node_manager, &mut state)?;
+        }
+
         while let Some(msg_len) = read_message(stream, &mut msg_buf)? {
             msg_buf.drain(..2); // remove length prefix
-            if let Err(error) = handle_command(
-                stream,
-                node_manager,
-                &msg_buf[..msg_len],
-                &mut last_telemetry_timestamp,
-            ) {
+            if let Err(error) =
+                handle_command(stream, node_manager, &msg_buf[..msg_len], &mut state)
+            {
                 eprintln!("Error handling webserver command: {error:#}");
                 send_error_message(stream, format!("{error:#}"))?;
             }
@@ -171,50 +237,34 @@ fn handle_event(
     stream: &mut TcpStream,
     node_manager: &NodeManager<'_>,
     event: Event,
-    last_telemetry_timestamp: &mut i64,
+    state: &mut ConnectionState,
 ) -> Result<()> {
     match event {
         Event::NodeListUpdated => send_nodes_message(stream, node_manager),
         Event::FieldUpdated(update) => {
             let node_id = update.field.key.node_id;
-            // Use the sample carried by the event rather than re-reading the cache, which may
-            // already hold a newer value.
-            let field = node_manager.field_value_snapshot(
-                &update.field,
-                update.timestamp,
-                update.value.clone(),
-            );
-
+            // Messages are built from the sample carried by the event rather than from the cache,
+            // which may already hold a newer value.
             match update.source {
                 FieldUpdateSource::FieldGetRes => send_message(
                     stream,
                     "field_get_response",
-                    FieldValueContent::from_field(node_id, field),
+                    FieldValueContent::from_field(
+                        node_id,
+                        field_value_snapshot(node_manager, &update),
+                    ),
                 ),
                 FieldUpdateSource::ParameterSetConfirmation => send_message(
                     stream,
                     "parameter_set_confirmation",
-                    FieldValueContent::from_field(node_id, field),
+                    FieldValueContent::from_field(
+                        node_id,
+                        field_value_snapshot(node_manager, &update),
+                    ),
                 ),
                 FieldUpdateSource::TelemetryUpdate => {
-                    let previous_timestamp = *last_telemetry_timestamp;
-                    let timestamp = clock::now().as_millisecond();
-                    *last_telemetry_timestamp = timestamp;
-
-                    let node = NodeTelemetrySnapshot {
-                        id: node_id,
-                        name: field.node_name.clone(),
-                        telemetry: vec![field],
-                    };
-                    send_message(
-                        stream,
-                        "telemetry_delta",
-                        TelemetryDeltaContent {
-                            prev_timestamp: previous_timestamp,
-                            timestamp,
-                            nodes: telemetry_nodes_from_snapshots(vec![node]),
-                        },
-                    )
+                    state.deltas.push(update, Instant::now());
+                    Ok(())
                 }
             }
         }
@@ -223,11 +273,57 @@ fn handle_event(
     }
 }
 
+fn field_value_snapshot(
+    node_manager: &NodeManager<'_>,
+    update: &FieldUpdate,
+) -> FieldValueSnapshot {
+    node_manager.field_value_snapshot(&update.field, update.timestamp, &update.value)
+}
+
+/// Sends the pending telemetry updates as one `telemetry_delta` message.
+fn send_telemetry_delta(
+    stream: &mut TcpStream,
+    node_manager: &NodeManager<'_>,
+    state: &mut ConnectionState,
+) -> Result<()> {
+    let updates = state.deltas.take();
+    if updates.is_empty() {
+        return Ok(());
+    }
+
+    let mut nodes: Vec<NodeTelemetrySnapshot> = Vec::new();
+    for update in updates {
+        let field = field_value_snapshot(node_manager, &update);
+        // Updates are sorted by node, so a node's fields are consecutive.
+        match nodes.last_mut() {
+            Some(node) if node.id == update.field.key.node_id => node.telemetry.push(field),
+            _ => nodes.push(NodeTelemetrySnapshot {
+                id: update.field.key.node_id,
+                name: update.field.node_name.clone(),
+                telemetry: vec![field],
+            }),
+        }
+    }
+
+    let prev_timestamp = state.last_telemetry_timestamp;
+    let timestamp = clock::now().as_millisecond();
+    state.last_telemetry_timestamp = timestamp;
+    send_message(
+        stream,
+        "telemetry_delta",
+        TelemetryDeltaContent {
+            prev_timestamp,
+            timestamp,
+            nodes: telemetry_nodes_from_snapshots(nodes),
+        },
+    )
+}
+
 fn handle_command(
     stream: &mut TcpStream,
     node_manager: &NodeManager<'_>,
     message: &[u8],
-    last_telemetry_timestamp: &mut i64,
+    state: &mut ConnectionState,
 ) -> Result<()> {
     let incoming: IncomingMessage = serde_json::from_slice(message)
         .with_context(|| "failed to decode webserver command as JSON")?;
@@ -263,7 +359,9 @@ fn handle_command(
         "get_telemetry" => {
             let timestamp = clock::now().as_millisecond();
             send_telemetry_message(stream, node_manager, timestamp)?;
-            *last_telemetry_timestamp = timestamp;
+            state.last_telemetry_timestamp = timestamp;
+            // The full message already contains these values (or newer ones).
+            state.deltas.clear();
             Ok(())
         }
         other => bail!("unsupported command type {other}"),
@@ -649,13 +747,13 @@ mod tests {
         let dispatcher = EventDispatcher::new();
         let manager = NodeManager::new(&dispatcher, test_mapping());
         register_test_node(&manager);
-        let mut timestamp = 0;
+        let mut state = ConnectionState::new(0);
 
         handle_command(
             &mut server,
             &manager,
             br#"{"type":"get_nodes","content":{}}"#,
-            &mut timestamp,
+            &mut state,
         )
         .expect("get_nodes should succeed");
 
@@ -688,19 +786,19 @@ mod tests {
         clock::set_now(Timestamp::from_second(100).unwrap());
         insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![198, 0]));
         clock::set_now(Timestamp::from_second(200).unwrap());
-        let mut last_telemetry_timestamp = 0;
+        let mut state = ConnectionState::new(0);
         handle_command(
             &mut server,
             &manager,
             br#"{"type":"get_telemetry","content":{}}"#,
-            &mut last_telemetry_timestamp,
+            &mut state,
         )
         .expect("get_telemetry should succeed");
 
         let message = read_json_message(&mut client);
         assert_eq!(message["type"], "telemetry");
         assert_eq!(message["content"]["timestamp"], 200_000);
-        assert_eq!(last_telemetry_timestamp, 200_000);
+        assert_eq!(state.last_telemetry_timestamp, 200_000);
 
         let field = &message["content"]["nodes"][0]["telemetry"][0];
         assert_eq!(field["id"], 10);
@@ -722,7 +820,7 @@ mod tests {
         dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "socket-test");
         let manager = NodeManager::new(&dispatcher, test_mapping());
         register_test_node(&manager);
-        let mut timestamp = 0;
+        let mut state = ConnectionState::new(0);
 
         handle_command(
             &mut server,
@@ -733,7 +831,7 @@ mod tests {
                     "field": { "value_type": "raw", "field_name": "ECU:pressure_adc" }
                 }
             }"#,
-            &mut timestamp,
+            &mut state,
         )
         .expect("request_field should succeed");
 
@@ -757,7 +855,7 @@ mod tests {
         dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "socket-test");
         let manager = NodeManager::new(&dispatcher, test_mapping());
         register_test_node(&manager);
-        let mut timestamp = 0;
+        let mut state = ConnectionState::new(0);
 
         handle_command(
             &mut server,
@@ -769,7 +867,7 @@ mod tests {
                     "value": 60.0
                 }
             }"#,
-            &mut timestamp,
+            &mut state,
         )
         .expect("set_parameter should succeed");
 
@@ -823,7 +921,7 @@ mod tests {
         // The cache already holds a newer value than the one in the event below.
         insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![200, 0]));
 
-        let mut last_telemetry_timestamp = 0;
+        let mut state = ConnectionState::new(0);
         handle_event(
             &mut server,
             &manager,
@@ -834,9 +932,10 @@ mod tests {
                 payloads::CanDataValue::UInt16(198),
                 FieldUpdateSource::TelemetryUpdate,
             ),
-            &mut last_telemetry_timestamp,
+            &mut state,
         )
-        .expect("delta should be sent");
+        .expect("update should be buffered");
+        send_telemetry_delta(&mut server, &manager, &mut state).expect("delta should be sent");
 
         let message = read_json_message(&mut client);
         assert_eq!(message["type"], "telemetry_delta");
@@ -862,7 +961,7 @@ mod tests {
                 payloads::CanDataValue::UInt8(100),
                 FieldUpdateSource::ParameterSetConfirmation,
             ),
-            &mut 0,
+            &mut ConnectionState::new(0),
         )
         .expect("confirmation should be sent");
 
@@ -889,7 +988,7 @@ mod tests {
                 message: "node rejected setting parameter ECU:valve_raw: ParameterLocked"
                     .to_string(),
             },
-            &mut 0,
+            &mut ConnectionState::new(0),
         )
         .expect("error should be sent");
 
@@ -973,6 +1072,173 @@ mod tests {
         tx.send(Event::NodeListUpdated).unwrap();
         tx.send(Event::Shutdown).unwrap();
         assert!(!discard_events_until(&rx, Instant::now() + period));
+    }
+
+    #[test]
+    fn telemetry_delta_contains_only_the_latest_update_per_field() {
+        let (mut client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        clock::set_now(Timestamp::from_second(100).unwrap());
+
+        let mut state = ConnectionState::new(1_000);
+        for (second, raw) in [(1, 196), (2, 197), (3, 198)] {
+            handle_event(
+                &mut server,
+                &manager,
+                field_update(
+                    &manager,
+                    10,
+                    Timestamp::from_second(second).unwrap(),
+                    payloads::CanDataValue::UInt16(raw),
+                    FieldUpdateSource::TelemetryUpdate,
+                ),
+                &mut state,
+            )
+            .unwrap();
+        }
+        let mut buffer = Vec::new();
+        assert_eq!(
+            read_message(&mut client, &mut buffer).unwrap(),
+            None,
+            "telemetry updates must not be sent one by one"
+        );
+
+        send_telemetry_delta(&mut server, &manager, &mut state).unwrap();
+
+        let message = read_json_message(&mut client);
+        assert_eq!(message["type"], "telemetry_delta");
+        assert_eq!(message["content"]["prev_timestamp"], 1_000);
+        assert_eq!(message["content"]["timestamp"], 100_000);
+        let telemetry = message["content"]["nodes"][0]["telemetry"]
+            .as_array()
+            .unwrap();
+        assert_eq!(telemetry.len(), 1);
+        assert_eq!(telemetry[0]["raw"], 198);
+        assert_eq!(telemetry[0]["timestamp"], 3_000);
+        assert_eq!(state.last_telemetry_timestamp, 100_000);
+
+        // Nothing is left to send.
+        send_telemetry_delta(&mut server, &manager, &mut state).unwrap();
+        assert_eq!(read_message(&mut client, &mut buffer).unwrap(), None);
+    }
+
+    #[test]
+    fn telemetry_delta_flush_deadline_is_not_postponed_by_new_updates() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        let update = |raw| match field_update(
+            &manager,
+            10,
+            Timestamp::UNIX_EPOCH,
+            payloads::CanDataValue::UInt16(raw),
+            FieldUpdateSource::TelemetryUpdate,
+        ) {
+            Event::FieldUpdated(update) => update,
+            _ => unreachable!(),
+        };
+
+        let mut deltas = TelemetryDeltaBuffer::default();
+        let start = Instant::now();
+        assert_eq!(deltas.time_until_flush(start), None);
+
+        deltas.push(update(1), start);
+        deltas.push(update(2), start + Duration::from_millis(40));
+        assert!(!deltas.is_due(start + Duration::from_millis(49)));
+        assert!(deltas.is_due(start + TELEMETRY_DELTA_INTERVAL));
+
+        assert_eq!(deltas.take().len(), 1);
+        assert_eq!(deltas.time_until_flush(start), None);
+    }
+
+    #[test]
+    fn get_telemetry_clears_pending_deltas() {
+        let (mut client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+
+        let mut state = ConnectionState::new(0);
+        handle_event(
+            &mut server,
+            &manager,
+            field_update(
+                &manager,
+                10,
+                Timestamp::UNIX_EPOCH,
+                payloads::CanDataValue::UInt16(198),
+                FieldUpdateSource::TelemetryUpdate,
+            ),
+            &mut state,
+        )
+        .unwrap();
+        handle_command(
+            &mut server,
+            &manager,
+            br#"{"type":"get_telemetry","content":{}}"#,
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(read_json_message(&mut client)["type"], "telemetry");
+
+        send_telemetry_delta(&mut server, &manager, &mut state).unwrap();
+        let mut buffer = Vec::new();
+        assert_eq!(read_message(&mut client, &mut buffer).unwrap(), None);
+    }
+
+    #[test]
+    fn connected_worker_sends_batched_telemetry_deltas() {
+        let (mut client, mut server) = tcp_pair();
+        configure_stream(&server).unwrap();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        let (tx, rx) = mpsc::channel();
+
+        let manager = &manager;
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || connected_socket_worker(&mut server, manager, &rx));
+            // Let the worker send its snapshots and start waiting for events.
+            thread::sleep(Duration::from_millis(200));
+            for raw in [196, 197, 198] {
+                tx.send(field_update(
+                    manager,
+                    10,
+                    Timestamp::UNIX_EPOCH,
+                    payloads::CanDataValue::UInt16(raw),
+                    FieldUpdateSource::TelemetryUpdate,
+                ))
+                .unwrap();
+            }
+
+            let mut buffer = Vec::new();
+            let mut delta = None;
+            let start = Instant::now();
+            while delta.is_none() && start.elapsed() < Duration::from_secs(2) {
+                match read_message(&mut client, &mut buffer).unwrap() {
+                    Some(len) => {
+                        let message: serde_json::Value =
+                            serde_json::from_slice(&buffer[2..2 + len]).unwrap();
+                        buffer.drain(..len + 2);
+                        if message["type"] == "telemetry_delta" {
+                            delta = Some(message);
+                        }
+                    }
+                    None => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+
+            drop(tx);
+            worker.join().unwrap().unwrap();
+            let delta = delta.expect("a telemetry_delta should arrive");
+            let telemetry = delta["content"]["nodes"][0]["telemetry"]
+                .as_array()
+                .unwrap();
+            assert_eq!(telemetry.len(), 1);
+            assert_eq!(telemetry[0]["raw"], 198);
+        });
     }
 
     /// A field update event for a field of the node registered by `register_test_node`.
