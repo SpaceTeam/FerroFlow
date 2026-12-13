@@ -9,7 +9,7 @@ use std::{collections::HashMap, sync::Mutex};
 
 use anyhow::anyhow;
 use anyhow::{Context, Result, bail};
-use common::custom_chrono::Utc;
+use common::clock;
 use dashmap::DashMap;
 use liquidcan::{
     CanMessage, CanMessageId,
@@ -203,7 +203,7 @@ impl<'a> NodeManager<'a> {
         can_msg_id: CanMessageId,
         group_update: TelemetryGroupUpdatePayload,
     ) -> Result<()> {
-        let timestamp = Utc::now();
+        let timestamp = clock::now();
 
         let node_id = can_msg_id.sender_id();
 
@@ -276,7 +276,7 @@ impl<'a> NodeManager<'a> {
         can_msg_id: CanMessageId,
         res: FieldGetResPayload,
     ) -> Result<()> {
-        let timestamp = Utc::now();
+        let timestamp = clock::now();
 
         let node_id = can_msg_id.sender_id();
 
@@ -333,7 +333,7 @@ impl<'a> NodeManager<'a> {
         can_msg_id: CanMessageId,
         payload: HeartbeatPayload,
     ) -> Result<()> {
-        let timestamp = Utc::now();
+        let timestamp = clock::now();
         let node_id = can_msg_id.sender_id();
 
         let node = self.can_nodes.get(&node_id).with_context(|| {
@@ -365,7 +365,7 @@ impl<'a> NodeManager<'a> {
                 .map(|(_, counter)| counter + 1)
                 .unwrap_or(0);
 
-            *latest_heartbeat_sent = Some((Utc::now(), next_heartbeat));
+            *latest_heartbeat_sent = Some((clock::now(), next_heartbeat));
 
             self.event_dispatcher
                 .dispatch(events::Event::SendCanMessage {
@@ -526,7 +526,7 @@ impl<'a> NodeManager<'a> {
 mod tests {
     use std::{sync::mpsc, time::Duration};
 
-    use crate::common::custom_chrono::Utc;
+    use crate::common::clock;
     use liquidcan::payloads::{CanDataType, CanDataValue, ParameterSetReqPayload};
     use serde_json::json;
     use toml::Value;
@@ -632,7 +632,7 @@ mod tests {
             .get(&5)
             .expect("node should exist")
             .values
-            .insert(10, (Utc::now(), CanDataValue::Raw(vec![1, 2, 3])));
+            .insert(10, (clock::now(), CanDataValue::Raw(vec![1, 2, 3])));
 
         let err = manager
             .try_get_value("ECU:pressure_adc")
@@ -1218,7 +1218,7 @@ raw_field = "pump_enable_raw"
             },
         );
         node.values
-            .insert(10, (Utc::now(), CanDataValue::UInt16(198)));
+            .insert(10, (clock::now(), CanDataValue::UInt16(198)));
 
         manager.can_nodes.insert(5, node);
     }

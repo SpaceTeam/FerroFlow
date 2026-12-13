@@ -99,9 +99,9 @@ fn flush_batch(conn: &mut PgConnection, batch: &mut Vec<FieldLog>) -> Result<()>
 mod tests {
     use std::{thread, time::Duration};
 
-    use chrono::Utc;
     use diesel::{QueryDsl, RunQueryDsl, dsl::count_star};
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+    use jiff::Timestamp;
     use serde_json::json;
     use testcontainers::{
         GenericImage, ImageExt,
@@ -117,8 +117,10 @@ mod tests {
     fn flush_batch_inserts_logs_into_timescaledb() {
         let (_container, database_url) = start_timescaledb_test_database();
         let mut conn = connect_with_retry(&database_url);
+        // 2024-03-09T16:00:01.234Z
+        let timestamp = Timestamp::from_millisecond(1_710_000_001_234).unwrap();
         let mut batch = vec![FieldLog {
-            timestamp: Utc::now(),
+            timestamp,
             node_id: 7,
             field_id: 11,
             field_name: "temperature".into(),
@@ -135,6 +137,22 @@ mod tests {
             .expect("row count query should succeed");
 
         assert_eq!(row_count, 1);
+
+        // Postgres must see the same instant that was written...
+        let stored_millis = field_logs::table
+            .select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "(extract(epoch from timestamp) * 1000)::bigint",
+            ))
+            .first::<i64>(&mut conn)
+            .expect("timestamp query should succeed");
+        assert_eq!(stored_millis, 1_710_000_001_234);
+
+        // ...and reading it back must give the original timestamp.
+        let stored = field_logs::table
+            .select(field_logs::timestamp)
+            .first::<Timestamp>(&mut conn)
+            .expect("timestamp query should succeed");
+        assert_eq!(stored, timestamp);
     }
 
     fn start_timescaledb_test_database() -> (testcontainers::Container<GenericImage>, String) {

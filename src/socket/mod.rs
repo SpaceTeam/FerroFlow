@@ -11,7 +11,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::common::custom_chrono::Utc;
+use crate::common::clock;
 
 use crate::{
     config::WebserverSocketConfig,
@@ -124,7 +124,7 @@ fn connected_socket_worker(
         return Ok(());
     }
 
-    let mut last_telemetry_timestamp = Utc::now().timestamp_millis();
+    let mut last_telemetry_timestamp = clock::now().as_millisecond();
     send_nodes_message(stream, node_manager)?;
     send_telemetry_message(stream, node_manager, last_telemetry_timestamp)?;
 
@@ -197,7 +197,7 @@ fn handle_event(
                 }
                 events::NodeFieldUpdateSource::TelemetryUpdate => {
                     let previous_timestamp = *last_telemetry_timestamp;
-                    let timestamp = Utc::now().timestamp_millis();
+                    let timestamp = clock::now().as_millisecond();
                     *last_telemetry_timestamp = timestamp;
 
                     let node = NodeTelemetrySnapshot {
@@ -259,7 +259,7 @@ fn handle_command(
         }
         "get_nodes" => send_nodes_message(stream, node_manager),
         "get_telemetry" => {
-            let timestamp = Utc::now().timestamp_millis();
+            let timestamp = clock::now().as_millisecond();
             send_telemetry_message(stream, node_manager, timestamp)?;
             *last_telemetry_timestamp = timestamp;
             Ok(())
@@ -501,7 +501,7 @@ impl From<FieldValueSnapshot> for TelemetryFieldContent {
     fn from(value: FieldValueSnapshot) -> Self {
         Self {
             id: value.id,
-            timestamp: value.timestamp.timestamp_millis(),
+            timestamp: value.timestamp.as_millisecond(),
             name: value.name,
             raw_name: value.raw_name,
             mapped_name: value.mapped_name,
@@ -572,6 +572,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    use jiff::Timestamp;
     use liquidcan::{CanMessage, CanMessageId, payloads};
     use serde_json::json;
 
@@ -681,9 +682,9 @@ mod tests {
         register_test_node(&manager);
         // The mocked clock is set in seconds; the protocol uses milliseconds. The value is
         // received at t=100 s and the message is generated at t=200 s.
-        Utc::set_timestamp(100);
+        clock::set_now(Timestamp::from_second(100).unwrap());
         insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![198, 0]));
-        Utc::set_timestamp(200);
+        clock::set_now(Timestamp::from_second(200).unwrap());
         let mut last_telemetry_timestamp = 0;
         handle_command(
             &mut server,
@@ -815,7 +816,7 @@ mod tests {
         let dispatcher = EventDispatcher::new();
         let manager = NodeManager::new(&dispatcher, test_mapping());
         register_test_node(&manager);
-        Utc::set_timestamp(100);
+        clock::set_now(Timestamp::from_second(100).unwrap());
         // The cache already holds a newer value than the one in the event below.
         insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![200, 0]));
 
@@ -825,7 +826,7 @@ mod tests {
             &manager,
             Event::NodeFieldUpdated(
                 crate::db::FieldLog {
-                    timestamp: chrono::DateTime::from_timestamp(50, 0).unwrap(),
+                    timestamp: Timestamp::from_second(50).unwrap(),
                     node_id: 5,
                     field_id: 10,
                     field_name: "pressure_adc".to_string(),

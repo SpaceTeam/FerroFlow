@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::RwLock};
 
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use jiff::Timestamp;
 use liquidcan::payloads::{CanDataType, CanDataValue};
 
 pub struct CanNode {
@@ -9,9 +9,9 @@ pub struct CanNode {
     pub telemetry_fields: HashMap<u8, FieldInfo>,
     pub parameter_fields: HashMap<u8, FieldInfo>,
     pub telemetry_groups: HashMap<u8, TelemetryGroupDefinition>,
-    pub values: DashMap<u8, (DateTime<Utc>, CanDataValue)>,
-    pub latest_heartbeat_sent: RwLock<Option<(DateTime<Utc>, u32)>>,
-    pub latest_heartbeat_received: RwLock<Option<(DateTime<Utc>, u32)>>,
+    pub values: DashMap<u8, (Timestamp, CanDataValue)>,
+    pub latest_heartbeat_sent: RwLock<Option<(Timestamp, u32)>>,
+    pub latest_heartbeat_received: RwLock<Option<(Timestamp, u32)>>,
 }
 
 impl CanNode {

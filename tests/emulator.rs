@@ -1,10 +1,10 @@
 mod common;
 
 use crate::common::ShutdownGuard;
-use chrono::{DateTime, Utc};
 use ferro_flow::config::{Config, WebserverSocketConfig};
 use ferro_flow::nodes::mapping::Mapping;
 use ferro_flow::{events, nodes, run_with_dependencies};
+use jiff::Timestamp;
 use liquidcan::payloads::CanDataType;
 use std::{io::Write, time::Instant};
 use testcontainers::core::logs::LogFrame;
@@ -146,7 +146,7 @@ fn test_telemetry_group_updates() {
         start_time = Instant::now();
         let mut first_update_time = Instant::now();
 
-        let mut prev_msg_time: DateTime<Utc> = DateTime::from_timestamp_nanos(0);
+        let mut prev_msg_time = Timestamp::UNIX_EPOCH;
         let mut update_count = 0;
         loop {
             if let Some(tel_value) = node.values.get(&telemetry_value_id) {

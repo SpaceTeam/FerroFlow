@@ -3,10 +3,10 @@
 
 use std::{thread, time::Duration};
 
-use common::custom_chrono::Utc;
 use diesel::{PgConnection, QueryableByName, RunQueryDsl, prelude::*};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
-use ferro_flow::{common, db, events};
+use ferro_flow::{db, events};
+use jiff::Timestamp;
 use liquidcan::payloads::CanDataValue;
 use serde_json::json;
 use testcontainers::{
@@ -34,7 +34,7 @@ fn logging_worker_persists_events_to_timescaledb() {
 
         event_dispatcher.dispatch(events::Event::NodeFieldUpdated(
             db::FieldLog {
-                timestamp: Utc::now(),
+                timestamp: Timestamp::now(),
                 node_id: 3,
                 field_id: 99,
                 field_name: "tank_pressure".into(),

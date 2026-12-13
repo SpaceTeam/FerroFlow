@@ -1,7 +1,6 @@
 use crate::nodes::mapping::FieldType;
 use anyhow::Result;
-use chrono::DateTime;
-use chrono::Utc;
+use jiff::Timestamp;
 use liquidcan::payloads::CanDataValue;
 
 use super::super::can_node::CanNode;
@@ -33,7 +32,7 @@ pub struct NodeTelemetrySnapshot {
 #[derive(Clone, Debug)]
 pub struct FieldValueSnapshot {
     pub id: u8,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub node_name: String,
     pub raw_name: String,
     pub mapped_name: Option<String>,
@@ -153,7 +152,7 @@ impl<'a> NodeManager<'a> {
         &self,
         node_id: u8,
         field_id: u8,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         raw_value: CanDataValue,
     ) -> Option<FieldValueSnapshot> {
         self.can_nodes.get(&node_id).and_then(|node| {
@@ -199,7 +198,7 @@ impl<'a> NodeManager<'a> {
         &self,
         node: &CanNode,
         field_id: u8,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         raw_value: CanDataValue,
     ) -> Option<FieldValueSnapshot> {
         let node_name = &node.registration_info.device_name;

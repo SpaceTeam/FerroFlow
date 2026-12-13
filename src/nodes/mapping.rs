@@ -494,7 +494,6 @@ where
 mod tests {
     use std::{fs, path::PathBuf};
 
-    use crate::common::custom_chrono::Utc;
     use liquidcan::payloads::{CanDataType, CanDataValue};
     use toml::Value;
 
@@ -1012,7 +1011,7 @@ value = { slope = 1.0, offset = 0.0 }
         let path = std::env::temp_dir().join(format!(
             "ferro_flow_mapping_missing_{}_{}.toml",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
 
         let error = Mapping::load_mapping_from_file(path.to_str().unwrap())
@@ -1025,7 +1024,7 @@ value = { slope = 1.0, offset = 0.0 }
         let path = std::env::temp_dir().join(format!(
             "ferro_flow_mapping_missing_dir_{}_{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
 
         let error = Mapping::load_mapping_from_path(path.to_str().unwrap())
