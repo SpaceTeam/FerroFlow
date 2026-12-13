@@ -74,7 +74,7 @@ impl<'a> NodeManager<'a> {
                         // TODO: we should avoid having to look up the mapping every time
                         let mapped_name = self
                             .mapping
-                            .get_mapping_for_raw_field_name(&node_name, &field.name)
+                            .get_mapping_for_raw_field_name(&node_name, &field.name, field_type)
                             .map(|mapping| mapping.mapping_entry.name.clone());
 
                         let name = Self::field_name_mapper(
@@ -107,10 +107,21 @@ impl<'a> NodeManager<'a> {
         self.can_nodes
             .iter()
             .filter_map(|node| {
+                // `values` also caches parameters (from field get responses); only telemetry
+                // fields belong in a telemetry snapshot.
                 let telemetry = node
                     .values
                     .iter()
-                    .filter_map(|value| self.field_value_snapshot_from_node(&node, *value.key()))
+                    .filter(|entry| node.telemetry_fields.contains_key(entry.key()))
+                    .filter_map(|entry| {
+                        let (timestamp, raw_value) = entry.value().clone();
+                        self.field_value_snapshot_from_sample(
+                            &node,
+                            *entry.key(),
+                            timestamp,
+                            raw_value,
+                        )
+                    })
                     .collect::<Vec<_>>();
 
                 if telemetry.is_empty() {
@@ -134,6 +145,20 @@ impl<'a> NodeManager<'a> {
         self.can_nodes
             .get(&node_id)
             .and_then(|node| self.field_value_snapshot_from_node(&node, field_id))
+    }
+
+    /// Builds a snapshot for the given sample instead of the latest cached value, e.g. for the
+    /// sample carried by a field update event.
+    pub fn field_value_snapshot_for_sample(
+        &self,
+        node_id: u8,
+        field_id: u8,
+        timestamp: DateTime<Utc>,
+        raw_value: CanDataValue,
+    ) -> Option<FieldValueSnapshot> {
+        self.can_nodes.get(&node_id).and_then(|node| {
+            self.field_value_snapshot_from_sample(&node, field_id, timestamp, raw_value)
+        })
     }
 
     pub fn field_value_snapshot_by_mapped_name(
@@ -166,20 +191,27 @@ impl<'a> NodeManager<'a> {
         node: &CanNode,
         field_id: u8,
     ) -> Option<FieldValueSnapshot> {
-        let node_name = &node.registration_info.device_name;
-        let field = node
-            .telemetry_fields
-            .get(&field_id)
-            .or_else(|| node.parameter_fields.get(&field_id))?;
+        let (timestamp, raw_value) = node.values.get(&field_id)?.clone();
+        self.field_value_snapshot_from_sample(node, field_id, timestamp, raw_value)
+    }
 
-        let last_value = node.values.get(&field_id)?.clone();
-        let timestamp = last_value.0;
-        let raw_value = last_value.1;
+    fn field_value_snapshot_from_sample(
+        &self,
+        node: &CanNode,
+        field_id: u8,
+        timestamp: DateTime<Utc>,
+        raw_value: CanDataValue,
+    ) -> Option<FieldValueSnapshot> {
+        let node_name = &node.registration_info.device_name;
+        let (field, kind) = match node.telemetry_fields.get(&field_id) {
+            Some(field) => (field, FieldType::Telemetry),
+            None => (node.parameter_fields.get(&field_id)?, FieldType::Parameter),
+        };
 
         let raw_json = Self::can_data_value_to_json(raw_value.clone());
         let mapping = self
             .mapping
-            .get_mapping_for_raw_field_name(node_name, &field.name);
+            .get_mapping_for_raw_field_name(node_name, &field.name, kind);
 
         let (mapped_name, name, value, unit, logical) = if let Some(mapping) = mapping {
             let mapped = mapping.mapping_entry.mapped_value(&raw_value).ok();
@@ -206,7 +238,7 @@ impl<'a> NodeManager<'a> {
         } else {
             (
                 None,
-                field.name.clone(),
+                Self::field_name_mapper(node_name, None, &field.name),
                 raw_json.clone(),
                 String::new(),
                 serde_json::Value::Null,

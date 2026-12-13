@@ -39,7 +39,7 @@ pub fn spawn_logging_worker<'a>(
 
         loop {
             match rx.recv_timeout(flush_timeout) {
-                Ok(Event::NodeFieldUpdated(log, _)) => {
+                Ok(Event::NodeFieldUpdated(log, ..)) => {
                     batch.push(log);
                     if batch.len() < batch_size_limit {
                         continue;

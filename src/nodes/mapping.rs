@@ -219,17 +219,20 @@ impl Mapping {
         })
     }
 
+    /// Finds the mapping for a registered field. `kind` is the field's registered kind; a mapping
+    /// declared for the other kind doesn't apply, even if the raw names match.
     pub fn get_mapping_for_raw_field_name(
         &self,
         node: &str,
         field: &str,
+        kind: FieldKind,
     ) -> Option<MappingLookupResult<'_>> {
         self.mapping
             .get_key_value(node)
             .and_then(|(node, mapping_entries)| {
                 mapping_entries
                     .iter()
-                    .find(|mapping| mapping.raw_field == field)
+                    .find(|mapping| mapping.raw_field == field && mapping.field_type == kind)
                     .map(|mapping| MappingLookupResult {
                         node_name: node,
                         mapping_entry: mapping,
@@ -688,14 +691,20 @@ raw_field = "valve_raw"
         .expect("mapping should parse");
 
         let telemetry = mapping
-            .get_mapping_for_raw_field_name("ECU", "pressure_adc")
+            .get_mapping_for_raw_field_name("ECU", "pressure_adc", super::FieldType::Telemetry)
             .expect("telemetry mapping should exist");
         assert_eq!(telemetry.mapping_entry.name, "tank_pressure");
 
         let parameter = mapping
-            .get_mapping_for_raw_field_name("ECU", "valve_raw")
+            .get_mapping_for_raw_field_name("ECU", "valve_raw", super::FieldType::Parameter)
             .expect("parameter mapping should exist");
         assert_eq!(parameter.mapping_entry.name, "valve_opening");
+
+        assert!(
+            mapping
+                .get_mapping_for_raw_field_name("ECU", "valve_raw", super::FieldType::Telemetry)
+                .is_none()
+        );
     }
 
     #[test]

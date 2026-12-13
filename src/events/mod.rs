@@ -4,7 +4,7 @@ use std::hash::Hash;
 use std::sync::{RwLock, mpsc::Sender};
 
 use crate::sequence::Sequence;
-use liquidcan::{CanMessage, CanMessageId};
+use liquidcan::{CanMessage, CanMessageId, payloads::CanDataValue};
 use socketcan::CanAnyFrame;
 
 #[derive(Clone, Debug)]
@@ -13,7 +13,7 @@ pub enum Event {
         id: CanMessageId,
         message: CanMessage,
     },
-    NodeFieldUpdated(crate::db::FieldLog, NodeFieldUpdateSource),
+    NodeFieldUpdated(crate::db::FieldLog, NodeFieldUpdateSource, CanDataValue),
     NodeListUpdated,
     Shutdown,
     #[allow(unused)]
@@ -56,7 +56,7 @@ impl From<Event> for EventKind {
     fn from(value: Event) -> Self {
         match value {
             Event::CanMessageReceived { .. } => EventKind::CanMessageReceived,
-            Event::NodeFieldUpdated(_, _) => EventKind::NodeFieldUpdated,
+            Event::NodeFieldUpdated(..) => EventKind::NodeFieldUpdated,
             Event::NodeListUpdated => EventKind::NodeListUpdated,
             Event::Shutdown => EventKind::Shutdown,
             Event::SendCanMessage { .. } => EventKind::SendCanMessage,

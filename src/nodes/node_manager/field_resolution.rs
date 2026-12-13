@@ -1,5 +1,8 @@
+use std::collections::HashMap;
+
 use anyhow::{Context, Result, anyhow};
 
+use crate::nodes::can_node::FieldInfo;
 use crate::nodes::{FieldDescriptor, FieldKey, FieldKind, FieldSelector, NodeManager};
 
 impl NodeManager<'_> {
@@ -22,40 +25,61 @@ impl NodeManager<'_> {
                     .get_mapping_for_mapped_name(mapped_name)
                     .with_context(|| format!("no mapping exists for {mapped_name}"))?;
 
-                self.resolve_field_key(&FieldSelector::RawName {
-                    node_name: mapping.node_name.to_owned(),
-                    raw_field_name: mapping.mapping_entry.raw_field.clone(),
-                })
+                self.resolve_raw_name(
+                    mapping.node_name,
+                    &mapping.mapping_entry.raw_field,
+                    Some(mapping.mapping_entry.field_type),
+                )
                 .with_context(|| format!("mapped field {mapped_name} is not registered"))
             }
             FieldSelector::RawName {
                 node_name,
                 raw_field_name,
-            } => {
-                let node = self
-                    .can_nodes
-                    .iter()
-                    .find(|node| node.registration_info.device_name == *node_name)
-                    .with_context(|| format!("no registered node found with name {node_name}"))?;
-
-                let field_id = node
-                    .telemetry_fields
-                    .iter()
-                    .chain(node.parameter_fields.iter())
-                    .find(|(_, field)| field.name == *raw_field_name)
-                    .map(|(&field_id, _)| field_id)
-                    .with_context(|| {
-                        format!(
-                            "no registered field found with raw name {raw_field_name} in node {node_name}"
-                        )
-                    })?;
-
-                Ok(FieldKey {
-                    node_id: *node.key(),
-                    field_id,
-                })
-            }
+            } => self.resolve_raw_name(node_name, raw_field_name, None),
         }
+    }
+
+    /// Finds a registered field by node name and raw field name.
+    ///
+    /// With `kind`, only fields of that kind are considered. Without it, telemetry fields are
+    /// searched before parameters.
+    fn resolve_raw_name(
+        &self,
+        node_name: &str,
+        raw_field_name: &str,
+        kind: Option<FieldKind>,
+    ) -> Result<FieldKey> {
+        let node = self
+            .can_nodes
+            .iter()
+            .find(|node| node.registration_info.device_name == node_name)
+            .with_context(|| format!("no registered node found with name {node_name}"))?;
+
+        let find_in = |fields: &HashMap<u8, FieldInfo>| {
+            fields
+                .iter()
+                .find(|(_, field)| field.name == raw_field_name)
+                .map(|(&field_id, _)| field_id)
+        };
+        let telemetry_id = (kind != Some(FieldKind::Parameter))
+            .then(|| find_in(&node.telemetry_fields))
+            .flatten();
+        let field_id = telemetry_id
+            .or_else(|| {
+                (kind != Some(FieldKind::Telemetry))
+                    .then(|| find_in(&node.parameter_fields))
+                    .flatten()
+            })
+            .with_context(|| {
+                format!(
+                    "no registered field found with raw name {raw_field_name} in node {node_name}"
+                )
+            })?;
+
+        Ok(FieldKey {
+            node_id: *node.key(),
+            field_id,
+        })
     }
 
     /// Returns the current registered metadata for a field key.
@@ -79,7 +103,7 @@ impl NodeManager<'_> {
 
         let mapped_name = self
             .mapping
-            .get_mapping_for_raw_field_name(&node.registration_info.device_name, &field.name)
+            .get_mapping_for_raw_field_name(&node.registration_info.device_name, &field.name, kind)
             .map(|mapping| mapping.mapping_entry.name.clone());
 
         Ok(FieldDescriptor {
@@ -100,8 +124,10 @@ impl NodeManager<'_> {
         key: FieldKey,
     ) -> Result<Option<crate::nodes::mapping::MappingLookupResult<'_>>> {
         let descriptor = self.field_descriptor(key)?;
-        Ok(self
-            .mapping
-            .get_mapping_for_raw_field_name(&descriptor.node_name, &descriptor.raw_field_name))
+        Ok(self.mapping.get_mapping_for_raw_field_name(
+            &descriptor.node_name,
+            &descriptor.raw_field_name,
+            descriptor.kind,
+        ))
     }
 }

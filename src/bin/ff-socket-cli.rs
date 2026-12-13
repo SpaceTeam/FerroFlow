@@ -112,26 +112,18 @@ fn parse_command(line: &str) -> Result<Option<CliCommand>> {
         "get-mapped" => {
             let name = next_arg(&mut parts, "mapped field name")?;
             Ok(Some(CliCommand::Send(json!({
-                "type": "get_field",
+                "type": "request_field",
                 "content": {
-                    "field": {
-                        "type": "mapped",
-                        "name": name
-                    }
+                    "field": field_reference("mapped", name)
                 }
             }))))
         }
         "get-raw" => {
-            let node_name = next_arg(&mut parts, "node name")?;
-            let field_name = next_arg(&mut parts, "raw field name")?;
+            let field_name = raw_field_name(&mut parts)?;
             Ok(Some(CliCommand::Send(json!({
-                "type": "get_field",
+                "type": "request_field",
                 "content": {
-                    "field": {
-                        "type": "raw",
-                        "node_name": node_name,
-                        "field_name": field_name
-                    }
+                    "field": field_reference("raw", &field_name)
                 }
             }))))
         }
@@ -143,17 +135,13 @@ fn parse_command(line: &str) -> Result<Option<CliCommand>> {
             Ok(Some(CliCommand::Send(json!({
                 "type": "set_parameter",
                 "content": {
-                    "field": {
-                        "type": "mapped",
-                        "name": name
-                    },
+                    "field": field_reference("mapped", name),
                     "value": value
                 }
             }))))
         }
         "set-raw" => {
-            let node_name = next_arg(&mut parts, "node name")?;
-            let field_name = next_arg(&mut parts, "raw field name")?;
+            let field_name = raw_field_name(&mut parts)?;
             let value_text = parts.collect::<Vec<_>>().join(" ");
             if value_text.is_empty() {
                 bail!("missing JSON value");
@@ -163,11 +151,7 @@ fn parse_command(line: &str) -> Result<Option<CliCommand>> {
             Ok(Some(CliCommand::Send(json!({
                 "type": "set_parameter",
                 "content": {
-                    "field": {
-                        "type": "raw",
-                        "node_name": node_name,
-                        "field_name": field_name
-                    },
+                    "field": field_reference("raw", &field_name),
                     "value": value
                 }
             }))))
@@ -183,6 +167,21 @@ fn parse_command(line: &str) -> Result<Option<CliCommand>> {
         }
         other => bail!("unknown command {other}; type 'help'"),
     }
+}
+
+/// A protocol field reference; `value_type` is "mapped" or "raw".
+fn field_reference(value_type: &str, field_name: &str) -> Value {
+    json!({
+        "value_type": value_type,
+        "field_name": field_name
+    })
+}
+
+/// Reads `<node> <field>` and returns the qualified raw name `node:field`.
+fn raw_field_name<'a>(parts: &mut impl Iterator<Item = &'a str>) -> Result<String> {
+    let node_name = next_arg(parts, "node name")?;
+    let field_name = next_arg(parts, "raw field name")?;
+    Ok(format!("{node_name}:{field_name}"))
 }
 
 fn next_arg<'a>(
@@ -312,8 +311,8 @@ fn print_help() {
         r#"commands:
   nodes                         request current nodes
   telemetry                     request full telemetry snapshot
-  get-mapped <name>             request mapped field value
-  get-raw <node> <field>        request raw field by device_name + raw field name
+  get-mapped <name>             request a field value by mapped name
+  get-raw <node> <field>        request a field value by device name + raw field name
   set-mapped <name> <value>     set mapped parameter using a numeric mapped value
   set-raw <node> <field> <json> set raw parameter using a JSON value
   send-json <json>              send a complete protocol message
@@ -342,4 +341,57 @@ enum ConnectionResult {
 enum ReadState {
     Open(Vec<Vec<u8>>),
     Closed,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{CliCommand, parse_command};
+
+    fn sent_message(line: &str) -> Value {
+        match parse_command(line).expect("command should parse") {
+            Some(CliCommand::Send(message)) => message,
+            _ => panic!("command should send a message"),
+        }
+    }
+
+    // These must match the message shapes in src/socket/PROTOCOL.md.
+    #[test]
+    fn field_commands_use_the_protocol_field_reference_format() {
+        assert_eq!(
+            sent_message("get-mapped tank_pressure"),
+            json!({
+                "type": "request_field",
+                "content": { "field": { "value_type": "mapped", "field_name": "tank_pressure" } }
+            })
+        );
+        assert_eq!(
+            sent_message("get-raw ECU pressure_adc"),
+            json!({
+                "type": "request_field",
+                "content": { "field": { "value_type": "raw", "field_name": "ECU:pressure_adc" } }
+            })
+        );
+        assert_eq!(
+            sent_message("set-mapped valve_opening 60"),
+            json!({
+                "type": "set_parameter",
+                "content": {
+                    "field": { "value_type": "mapped", "field_name": "valve_opening" },
+                    "value": 60.0
+                }
+            })
+        );
+        assert_eq!(
+            sent_message("set-raw ECU valve_raw 100"),
+            json!({
+                "type": "set_parameter",
+                "content": {
+                    "field": { "value_type": "raw", "field_name": "ECU:valve_raw" },
+                    "value": 100
+                }
+            })
+        );
+    }
 }

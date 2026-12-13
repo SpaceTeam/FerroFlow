@@ -14,7 +14,9 @@ pub struct Config {
     pub webserver_socket: WebserverSocketConfig,
 }
 
+/// Keys missing from the config file fall back to the defaults below.
 #[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(default)]
 pub struct WebserverSocketConfig {
     pub enabled: bool,
     pub host: String,
@@ -41,4 +43,34 @@ pub fn load_config(path: &str) -> Result<Config> {
     config
         .try_deserialize()
         .with_context(|| format!("Failed to deserialize config from {}", path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_webserver_socket_section_falls_back_to_defaults() {
+        let config: Config = config_builder::Config::builder()
+            .add_source(config_builder::File::from_str(
+                r#"
+can_bus_interfaces: [can0]
+heartbeat_period: 1
+database_url: ""
+mapping_path: ""
+webserver_socket:
+  enabled: true
+"#,
+                config_builder::FileFormat::Yaml,
+            ))
+            .build()
+            .expect("config should build")
+            .try_deserialize()
+            .expect("partial webserver_socket section should deserialize");
+
+        assert!(config.webserver_socket.enabled);
+        assert_eq!(config.webserver_socket.host, "127.0.0.1");
+        assert_eq!(config.webserver_socket.port, 8080);
+        assert_eq!(config.webserver_socket.reconnect_period_ms, 3000);
+    }
 }

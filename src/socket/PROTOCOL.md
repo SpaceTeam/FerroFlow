@@ -2,7 +2,7 @@
 
 ## Message Format
 
-Messages are sent over TCP. Each message starts with a 2-byte unsigned big-endian length header, followed by the JSON-encoded message body.
+Messages are sent over TCP. Each message starts with a 2-byte unsigned big-endian length header, followed by the JSON-encoded message body. A message body can therefore be at most 65535 bytes long.
 
 Every message body is a JSON object:
 
@@ -11,52 +11,57 @@ Every message body is a JSON object:
   "type": "message_type",
   "content": {
     // message-specific data
-  },
+  }
 }
 ```
 
+## Timestamps
 
+All timestamps are milliseconds since the Unix epoch.
+
+- The `timestamp` of a field value is when FerroFlow received that value.
+- The `timestamp` of a `telemetry` or `telemetry_delta` message is when FerroFlow generated the message.
 
 ## Field References
 
 Fields can be referenced by either their mapped name or their raw name.
-Mapped names are unique across all nodes, while raw names are only unique within a node.
-Raw names are constructed from the node name and the field name: `<node_name>:<field_name>`.
-Seperate from this
+Mapped names are unique across all nodes, while raw field names are only unique within a node.
+Raw names are therefore qualified with the node name: `<node_name>:<field_name>`, for example `ECU:pressure_adc`.
+Neither node names nor field names may contain a `:`.
 
+Commands that target a field use a field reference with two properties:
 
+- `field_name`: a mapped name (`tank_pressure`) or a qualified raw name (`ECU:pressure_adc`). Any field can be referenced by its raw name; only mapped fields have a mapped name.
+- `value_type`: `mapped` or `raw`. For `set_parameter`, this says whether the supplied value is a mapped or a raw value. For `request_field`, it has no effect, because the response always contains both.
 
-The value is either the mapped or the raw value, depending on the `value_type` of the field reference.
+Mapped value, field selected by mapped name:
 
-Commands that target a field use one of these explicit references:
-
-mapped value reference, resolved by mapped name:
 ```json
 {
-    "value_type": "mapped",
-    "field_name": "tank_pressure"
+  "value_type": "mapped",
+  "field_name": "tank_pressure"
 }
 ```
 
-mapped value reference, resolved by raw name:
+Mapped value, field selected by raw name:
+
 ```json
 {
-    "value_type": "mapped",
-    "field_name": "ECU:tank_pressure"
+  "value_type": "mapped",
+  "field_name": "ECU:pressure_adc"
 }
 ```
 
-
-Raw value reference, resolved raw name:
+Raw value, field selected by raw name:
 
 ```json
 {
   "value_type": "raw",
-  "field_name": "ECU:tank_pressure"
+  "field_name": "ECU:pressure_adc"
 }
 ```
 
-Raw value reference, resolved mapped name:
+Raw value, field selected by mapped name:
 
 ```json
 {
@@ -69,7 +74,7 @@ Raw value reference, resolved mapped name:
 
 ### Telemetry
 
-Sent at connection and on request. Contains all current cached telemetry values for all nodes.
+Sent at connection and on request. Contains the latest cached value of every telemetry field of every node. Parameters are not included.
 
 ```json
 {
@@ -103,12 +108,15 @@ If a field has no mapping, `name` equals `raw_name`, `mapped_name` is `null`, `v
 
 ### TelemetryDelta
 
-Sent when telemetry values change. Contains values that changed since the previous `telemetry` or `telemetry_delta` message sent on the socket.
+Sent when a telemetry value changes. Contains values that changed since the previous `telemetry` or `telemetry_delta` message sent on the connection.
+`prev_timestamp` is the `timestamp` of that previous message.
 
 ```json
 {
   "type": "telemetry_delta",
   "content": {
+    "prev_timestamp": 1710000000000,
+    "timestamp": 1710000000020,
     "nodes": [
       {
         "id": 5,
@@ -116,7 +124,7 @@ Sent when telemetry values change. Contains values that changed since the previo
         "telemetry": [
           {
             "id": 10,
-            "timestamp": 1710000001000,
+            "timestamp": 1710000000015,
             "name": "tank_pressure",
             "raw_name": "ECU:pressure_adc",
             "mapped_name": "tank_pressure",
@@ -168,7 +176,8 @@ Sent at connection, whenever the registered node list changes, and on request.
 
 ### FieldGetResponse
 
-Sent in response to a `get_field` command once the value is available.
+Sent whenever a node answers a field request, for example after a `request_field` command. Requests made by FerroFlow itself (e.g. by sequences) also produce this message.
+The naming rules for unmapped fields are the same as for `telemetry`.
 
 ```json
 {
@@ -187,12 +196,24 @@ Sent in response to a `get_field` command once the value is available.
 }
 ```
 
+### Error
+
+Sent when a command could not be processed, for example because it is malformed or references an unknown field.
+
+```json
+{
+    "type": "error",
+    "content": {
+        "message": "no mapping exists for tank_presure"
+    }
+}
+```
+
 ## Commands To FerroFlow
 
 ### SetParameter
 
-Sets a parameter value. With a mapped reference, FerroFlow inverse-applies the mapping before sending the raw CAN value. With a raw reference, FerroFlow sends the JSON value converted directly to the registered CAN data type.
-The type of value set is defined by the `value_type` of the field reference.
+Sets a parameter value. With `"value_type": "mapped"`, FerroFlow inverse-applies the mapping before sending the raw CAN value. With `"value_type": "raw"`, FerroFlow converts the JSON value directly to the registered CAN data type.
 
 ```json
 {
@@ -200,7 +221,7 @@ The type of value set is defined by the `value_type` of the field reference.
     "content": {
         "field": {
             "value_type": "mapped",
-            "name": "valve_opening"
+            "field_name": "valve_opening"
         },
         "value": 60.0
     }
@@ -212,8 +233,8 @@ The type of value set is defined by the `value_type` of the field reference.
     "type": "set_parameter",
     "content": {
         "field": {
-              "value_type": "raw",
-              "name": "valve_opening"
+            "value_type": "raw",
+            "field_name": "ECU:valve_raw"
         },
         "value": 100
     }
@@ -222,16 +243,15 @@ The type of value set is defined by the `value_type` of the field reference.
 
 ### RequestField
 
-Requests the current value of a field from a node.
-The value is either the raw or the mapped value, depending on the `value_type` of the field reference.
+Asks a node for the current value of a field. The answer arrives asynchronously as a `field_get_response` message, which contains both the raw and the mapped value.
 
 ```json
 {
     "type": "request_field",
     "content": {
         "field": {
-          "value_type": "raw", 
-          "name": "valve_opening"
+            "value_type": "mapped",
+            "field_name": "tank_pressure"
         }
     }
 }
@@ -242,8 +262,8 @@ The value is either the raw or the mapped value, depending on the `value_type` o
     "type": "request_field",
     "content": {
         "field": {
-          "value_type": "mapped",
-          "name": "valve_opening"
+            "value_type": "raw",
+            "field_name": "ECU:pressure_adc"
         }
     }
 }

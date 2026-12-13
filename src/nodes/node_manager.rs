@@ -258,12 +258,13 @@ impl<'a> NodeManager<'a> {
                 node_id: node_id as i16,
                 field_id: id as i16,
                 field_name: field_info.name.clone(),
-                field_value: Self::can_data_value_to_json(value),
+                field_value: Self::can_data_value_to_json(value.clone()),
             };
             self.event_dispatcher
                 .dispatch(events::Event::NodeFieldUpdated(
                     telemetry_log,
                     events::NodeFieldUpdateSource::TelemetryUpdate,
+                    value,
                 ));
         }
 
@@ -314,13 +315,14 @@ impl<'a> NodeManager<'a> {
             node_id: node_id as i16,
             field_id: field_id as i16,
             field_name: field_info.name.clone(),
-            field_value: Self::can_data_value_to_json(value),
+            field_value: Self::can_data_value_to_json(value.clone()),
         };
 
         self.event_dispatcher
             .dispatch(events::Event::NodeFieldUpdated(
                 telemetry_log,
                 events::NodeFieldUpdateSource::FieldGetRes,
+                value,
             ));
 
         Ok(())
@@ -737,6 +739,72 @@ mod tests {
             .expect("unmapped raw parameter should be writable");
 
         assert_eq!(receive_parameter_set(&rx), (5, 20, CanDataValue::UInt8(42)));
+    }
+
+    #[test]
+    fn mapped_names_use_the_mapping_field_type_when_raw_names_collide() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-send-listener");
+        let mapping = Mapping::parse_mapping(
+            r##"
+[[mapping.ECU]]
+name = "valve_command"
+type = "parameter"
+raw_field = "valve"
+value = { slope = 2.0, offset = 0.0 }
+"##,
+        )
+        .expect("mapping should parse");
+        let manager = NodeManager::new(&dispatcher, mapping);
+
+        // A node that reports a valve's state as telemetry and accepts commands for it as a
+        // parameter, both under the same raw name.
+        let mut node = CanNode::new(RegistrationInfo {
+            telemetry_count: 1,
+            parameter_count: 1,
+            firmware_hash: 0,
+            protocol_hash: 0,
+            device_name: "ECU".to_string(),
+        });
+        node.telemetry_fields.insert(
+            30,
+            FieldInfo {
+                data_type: CanDataType::UInt8,
+                name: "valve".to_string(),
+            },
+        );
+        node.parameter_fields.insert(
+            31,
+            FieldInfo {
+                data_type: CanDataType::UInt8,
+                name: "valve".to_string(),
+            },
+        );
+        manager.can_nodes.insert(5, node);
+
+        assert_eq!(
+            manager
+                .resolve_field_key(&field_selector("valve_command"))
+                .unwrap(),
+            FieldKey {
+                node_id: 5,
+                field_id: 31,
+            }
+        );
+
+        manager
+            .set_mapped_value(&field_selector("valve_command"), 2.0)
+            .expect("mapped parameter should be writable");
+        assert_eq!(receive_parameter_set(&rx), (5, 31, CanDataValue::UInt8(1)));
+
+        // The parameter's mapping must not leak onto the telemetry field with the same raw name.
+        let fields = &manager.nodes_snapshot()[0].fields;
+        let telemetry = fields.iter().find(|field| field.id == 30).unwrap();
+        assert_eq!(telemetry.mapped_name, None);
+        assert_eq!(telemetry.name, "ECU:valve");
+        let parameter = fields.iter().find(|field| field.id == 31).unwrap();
+        assert_eq!(parameter.mapped_name.as_deref(), Some("valve_command"));
     }
 
     #[test]

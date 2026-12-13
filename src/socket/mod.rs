@@ -5,7 +5,7 @@ use std::{
     net::{SocketAddr, TcpStream, ToSocketAddrs},
     sync::mpsc::{self, TryRecvError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -22,6 +22,10 @@ use crate::{
 };
 
 const SOCKET_POLL_PERIOD: Duration = Duration::from_millis(50);
+/// How long a read waits for incoming data before the worker goes back to handling events.
+const SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(1);
+/// A webserver that doesn't accept any data for this long is treated as gone.
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn spawn_webserver_socket_worker<'a>(
     config: WebserverSocketConfig,
@@ -61,12 +65,9 @@ fn socket_worker(
         match TcpStream::connect(address) {
             Ok(mut stream) => {
                 println!("Connected to webserver socket at {address}");
-                if let Err(error) = stream.set_nonblocking(true) {
-                    eprintln!("Failed to configure webserver socket as nonblocking: {error:#}");
-                    return;
-                }
-
-                if let Err(error) = connected_socket_worker(&mut stream, node_manager, &rx) {
+                let result = configure_stream(&stream)
+                    .and_then(|()| connected_socket_worker(&mut stream, node_manager, &rx));
+                if let Err(error) = result {
                     eprintln!("Error in webserver socket worker: {error:#}");
                 } else {
                     println!("Webserver socket worker exiting gracefully.");
@@ -78,26 +79,58 @@ fn socket_worker(
             }
         }
 
-        match rx.recv_timeout(reconnect_period) {
-            Ok(Event::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+        if !discard_events_until(&rx, Instant::now() + reconnect_period) {
+            return;
         }
     }
 }
 
+/// Reads time out quickly so the worker can poll for events in between, while writes block
+/// (up to a timeout) so a message is never cut off halfway when the send buffer is full.
+fn configure_stream(stream: &TcpStream) -> Result<()> {
+    stream
+        .set_read_timeout(Some(SOCKET_READ_TIMEOUT))
+        .context("failed to set webserver socket read timeout")?;
+    stream
+        .set_write_timeout(Some(SOCKET_WRITE_TIMEOUT))
+        .context("failed to set webserver socket write timeout")?;
+    Ok(())
+}
+
+/// Drops queued events until `deadline` has passed and no more events are queued. A new
+/// connection starts with full snapshots, so events that were queued while disconnected are not
+/// needed. Returns `false` if the worker should stop (on `Shutdown` or when all senders are gone).
+fn discard_events_until(rx: &mpsc::Receiver<events::Event>, deadline: Instant) -> bool {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(Event::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => return true,
+        }
+    }
+}
+
+/// Runs one connection until shutdown (`Ok`) or until the connection fails or is closed (`Err`).
 fn connected_socket_worker(
     stream: &mut TcpStream,
     node_manager: &NodeManager<'_>,
     rx: &mpsc::Receiver<events::Event>,
 ) -> Result<()> {
     let mut msg_buf = Vec::new();
-    let mut last_telemetry_timestamp = Utc::now().timestamp_millis();
 
+    // Everything queued so far is covered by the full snapshots sent below.
+    if !discard_events_until(rx, Instant::now()) {
+        return Ok(());
+    }
+
+    let mut last_telemetry_timestamp = Utc::now().timestamp_millis();
     send_nodes_message(stream, node_manager)?;
     send_telemetry_message(stream, node_manager, last_telemetry_timestamp)?;
 
     loop {
         match rx.recv_timeout(SOCKET_POLL_PERIOD) {
+            Ok(Event::Shutdown) => return Ok(()),
             Ok(event) => {
                 handle_event(stream, node_manager, event, &mut last_telemetry_timestamp)?;
             }
@@ -140,14 +173,19 @@ fn handle_event(
 ) -> Result<()> {
     match event {
         Event::NodeListUpdated => send_nodes_message(stream, node_manager),
-        Event::NodeFieldUpdated(field_log, source) => {
-            let Some(field) = node_manager
-                .field_value_snapshot_by_id(field_log.node_id as u8, field_log.field_id as u8)
-            else {
+        Event::NodeFieldUpdated(field_log, source, value) => {
+            let node_id = field_log.node_id as u8;
+            // Use the sample carried by the event rather than re-reading the cache, which may
+            // already hold a newer value.
+            let Some(field) = node_manager.field_value_snapshot_for_sample(
+                node_id,
+                field_log.field_id as u8,
+                field_log.timestamp,
+                value,
+            ) else {
                 return Ok(());
             };
 
-            let node_id = field_log.node_id as u8;
             match source {
                 events::NodeFieldUpdateSource::FieldGetRes => {
                     let response = FieldGetResponseContent::from_field(node_id, field);
@@ -214,7 +252,7 @@ fn handle_command(
         }
         "request_field" => {
             let command: RequestFieldCommand = serde_json::from_value(incoming.content)
-                .with_context(|| "invalid get_field command content")?;
+                .with_context(|| "invalid request_field command content")?;
             request_field(node_manager, &command.field)?;
 
             Ok(())
@@ -305,19 +343,29 @@ fn send_message<T: Serialize>(
     message_type: &'static str,
     content: T,
 ) -> Result<()> {
-    let payload = serde_json::to_vec(&OutgoingMessage {
-        message_type,
-        content,
-    })?;
-    let len = u16::try_from(payload.len())
-        .with_context(|| format!("socket message too large: {} bytes", payload.len()))?;
+    // Build the whole frame (length prefix + JSON) first so it goes out in a single write.
+    let mut frame = vec![0_u8; 2];
+    serde_json::to_writer(
+        &mut frame,
+        &OutgoingMessage {
+            message_type,
+            content,
+        },
+    )?;
+    let payload_len = frame.len() - 2;
+    let len = u16::try_from(payload_len)
+        .with_context(|| format!("socket message too large: {payload_len} bytes"))?;
+    frame[..2].copy_from_slice(&len.to_be_bytes());
 
-    stream.write_all(&len.to_be_bytes())?;
-    stream.write_all(&payload)?;
+    stream.write_all(&frame)?;
     Ok(())
 }
 
-/// Attempts to read a single message from the socket. Returns true if a message was placed in the message buffer, false otherwise.
+/// Attempts to read a single message from the socket.
+///
+/// Returns the message length if a complete message (including its 2-byte length prefix) is at
+/// the start of `message_buffer`, `Ok(None)` if no complete message is available yet, and an error
+/// once the peer has closed the connection and no complete message is left.
 fn read_message(stream: &mut TcpStream, message_buffer: &mut Vec<u8>) -> Result<Option<usize>> {
     // Do we already have a full message in the buffer from a previous read?
     if let Some(msg_len) = buffer_contains_full_message(message_buffer) {
@@ -326,10 +374,14 @@ fn read_message(stream: &mut TcpStream, message_buffer: &mut Vec<u8>) -> Result<
 
     // Read more data
     let mut scratch = [0_u8; 4096];
+    let mut peer_closed = false;
 
     loop {
         match stream.read(&mut scratch) {
-            Ok(0) => break, // EOF, socket closed
+            Ok(0) => {
+                peer_closed = true;
+                break;
+            }
             Ok(bytes_read) => message_buffer.extend_from_slice(&scratch[..bytes_read]),
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -342,6 +394,8 @@ fn read_message(stream: &mut TcpStream, message_buffer: &mut Vec<u8>) -> Result<
     // Do we have a full message now?
     if let Some(msg_len) = buffer_contains_full_message(message_buffer) {
         Ok(Some(msg_len))
+    } else if peer_closed {
+        bail!("webserver closed the connection")
     } else {
         Ok(None)
     }
@@ -512,7 +566,11 @@ impl FieldGetResponseContent {
 
 #[cfg(test)]
 mod tests {
-    use std::{net::TcpListener, sync::mpsc, time::Duration};
+    use std::{
+        net::TcpListener,
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
 
     use liquidcan::{CanMessage, CanMessageId, payloads};
     use serde_json::json;
@@ -621,23 +679,28 @@ mod tests {
         let dispatcher = EventDispatcher::new();
         let manager = NodeManager::new(&dispatcher, test_mapping());
         register_test_node(&manager);
-        let mut timestamp = 100;
-        Utc::set_timestamp(timestamp);
+        // The mocked clock is set in seconds; the protocol uses milliseconds. The value is
+        // received at t=100 s and the message is generated at t=200 s.
+        Utc::set_timestamp(100);
         insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![198, 0]));
+        Utc::set_timestamp(200);
+        let mut last_telemetry_timestamp = 0;
         handle_command(
             &mut server,
             &manager,
             br#"{"type":"get_telemetry","content":{}}"#,
-            &mut timestamp,
+            &mut last_telemetry_timestamp,
         )
         .expect("get_telemetry should succeed");
 
         let message = read_json_message(&mut client);
         assert_eq!(message["type"], "telemetry");
+        assert_eq!(message["content"]["timestamp"], 200_000);
+        assert_eq!(last_telemetry_timestamp, 200_000);
 
         let field = &message["content"]["nodes"][0]["telemetry"][0];
         assert_eq!(field["id"], 10);
-        assert_eq!(field["timestamp"], timestamp);
+        assert_eq!(field["timestamp"], 100_000);
         assert_eq!(field["name"], "tank_pressure");
         assert_eq!(field["raw_name"], "ECU:pressure_adc");
         assert_eq!(field["mapped_name"], "tank_pressure");
@@ -717,6 +780,140 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn telemetry_excludes_parameters_and_qualifies_unmapped_names() {
+        let (mut client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        register_test_node(&manager);
+        insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![198, 0]));
+        // A parameter value also lands in the cache (e.g. after request_field).
+        insert_field_value(&manager, 20, payloads::CanDataValue::Raw(vec![42]));
+
+        send_telemetry_message(&mut server, &manager, 0).expect("telemetry should be sent");
+
+        let message = read_json_message(&mut client);
+        let telemetry = message["content"]["nodes"][0]["telemetry"]
+            .as_array()
+            .expect("telemetry should be an array");
+        assert_eq!(
+            telemetry.len(),
+            1,
+            "parameters must not appear in telemetry"
+        );
+        assert_eq!(telemetry[0]["id"], 10);
+        assert_eq!(telemetry[0]["name"], "ECU:pressure_adc");
+        assert_eq!(telemetry[0]["raw_name"], "ECU:pressure_adc");
+        assert_eq!(telemetry[0]["mapped_name"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn telemetry_delta_uses_the_sample_carried_by_the_event() {
+        let (mut client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        Utc::set_timestamp(100);
+        // The cache already holds a newer value than the one in the event below.
+        insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![200, 0]));
+
+        let mut last_telemetry_timestamp = 0;
+        handle_event(
+            &mut server,
+            &manager,
+            Event::NodeFieldUpdated(
+                crate::db::FieldLog {
+                    timestamp: chrono::DateTime::from_timestamp(50, 0).unwrap(),
+                    node_id: 5,
+                    field_id: 10,
+                    field_name: "pressure_adc".to_string(),
+                    field_value: json!(198),
+                },
+                events::NodeFieldUpdateSource::TelemetryUpdate,
+                payloads::CanDataValue::UInt16(198),
+            ),
+            &mut last_telemetry_timestamp,
+        )
+        .expect("delta should be sent");
+
+        let message = read_json_message(&mut client);
+        assert_eq!(message["type"], "telemetry_delta");
+        let field = &message["content"]["nodes"][0]["telemetry"][0];
+        assert_eq!(field["raw"], 198);
+        assert_eq!(field["timestamp"], 50_000);
+    }
+
+    #[test]
+    fn read_message_returns_buffered_message_then_reports_closed_connection() {
+        let (mut client, mut server) = tcp_pair();
+        client.set_nonblocking(false).unwrap();
+        send_message(&mut client, "get_nodes", json!({})).expect("message should be sent");
+        drop(client);
+        configure_stream(&server).unwrap();
+
+        let mut buffer = Vec::new();
+        let mut message_len = None;
+        let start = Instant::now();
+        while message_len.is_none() && start.elapsed() < Duration::from_secs(2) {
+            message_len = read_message(&mut server, &mut buffer).expect("message should be read");
+        }
+        let message_len = message_len.expect("message should arrive");
+        buffer.drain(..message_len + 2);
+
+        let error = read_message(&mut server, &mut buffer)
+            .expect_err("a closed connection should be reported");
+        assert!(format!("{error:#}").contains("closed the connection"));
+    }
+
+    #[test]
+    fn connected_worker_stops_on_shutdown() {
+        let (_client, mut server) = tcp_pair();
+        configure_stream(&server).unwrap();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        let (tx, rx) = mpsc::channel();
+
+        let manager = &manager;
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || connected_socket_worker(&mut server, manager, &rx));
+            // Give the worker time to send its snapshots and start waiting for events.
+            thread::sleep(Duration::from_millis(200));
+            tx.send(Event::Shutdown).unwrap();
+
+            let start = Instant::now();
+            while !worker.is_finished() && start.elapsed() < Duration::from_secs(2) {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let stopped = worker.is_finished();
+            // Make sure the worker exits even if it ignored the shutdown, so the test can't hang.
+            drop(tx);
+            assert!(stopped, "worker should stop after Shutdown");
+            worker
+                .join()
+                .unwrap()
+                .expect("shutdown should be a graceful exit");
+        });
+    }
+
+    #[test]
+    fn reconnect_wait_lasts_the_full_period_while_events_arrive() {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..100 {
+            tx.send(Event::NodeListUpdated).unwrap();
+        }
+
+        let period = Duration::from_millis(200);
+        let start = Instant::now();
+        assert!(discard_events_until(&rx, start + period));
+        assert!(start.elapsed() >= period);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        tx.send(Event::NodeListUpdated).unwrap();
+        tx.send(Event::Shutdown).unwrap();
+        assert!(!discard_events_until(&rx, Instant::now() + period));
     }
 
     fn tcp_pair() -> (TcpStream, TcpStream) {
