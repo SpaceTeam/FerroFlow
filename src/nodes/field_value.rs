@@ -154,13 +154,6 @@ impl TryFrom<&str> for FieldSelector {
     }
 }
 
-/// Selects which representation of a field value is read or written.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ValueRepresentation {
-    Raw,
-    Mapped,
-}
-
 #[cfg(test)]
 mod tests {
     use super::{FieldKey, FieldSelector};

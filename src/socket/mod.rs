@@ -22,7 +22,7 @@ use crate::{
     events::{self, Event, EventKind},
     nodes::{
         FieldKey, FieldSelector, FieldUpdate, FieldUpdateSource, FieldValueSnapshot, NodeManager,
-        NodeTelemetrySnapshot, mapping::FieldType,
+        NodeTelemetrySnapshot,
     },
 };
 
@@ -388,10 +388,7 @@ fn send_nodes_message(stream: &mut TcpStream, node_manager: &NodeManager<'_>) ->
                     name: field.name,
                     raw_name: field.raw_name,
                     mapped_name: field.mapped_name,
-                    kind: match field.kind {
-                        FieldType::Telemetry => "telemetry",
-                        FieldType::Parameter => "parameter",
-                    },
+                    kind: field.kind.as_str(),
                 })
                 .collect(),
         })

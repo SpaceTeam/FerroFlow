@@ -7,7 +7,7 @@ mod node_manager;
 
 pub use field_value::{
     FieldDescriptor, FieldKey, FieldKind, FieldSelector, FieldUpdate, FieldUpdateSource,
-    ValueRepresentation, can_data_value_to_json,
+    can_data_value_to_json,
 };
 
 pub use node_manager::{FieldValueSnapshot, NodeManager, NodeSnapshot, NodeTelemetrySnapshot};

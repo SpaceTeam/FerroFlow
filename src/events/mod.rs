@@ -55,8 +55,8 @@ pub enum EventKind {
     Sequence,
 }
 
-impl From<Event> for EventKind {
-    fn from(value: Event) -> Self {
+impl From<&Event> for EventKind {
+    fn from(value: &Event) -> Self {
         match value {
             Event::CanMessageReceived { .. } => EventKind::CanMessageReceived,
             Event::FieldUpdated(_) => EventKind::FieldUpdated,
@@ -113,7 +113,7 @@ impl EventDispatcher {
         for listener in self.listeners.read().unwrap().iter() {
             if !listener
                 .subscribed_events
-                .contains(&EventKind::from(event.clone()))
+                .contains(&EventKind::from(&event))
             {
                 continue;
             }

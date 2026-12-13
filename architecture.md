@@ -7,9 +7,10 @@
 4. Logical values are derived from the mapped values
 5. Database and sockets have different batching policies:
    - Database: Every value is stored in the database (no leaving out of values that were updated multiple times in a batching window)
-   - Sockets: Values are accumulated and sent in batches (e.g., every xxms)
+   - Sockets: Telemetry values are accumulated and sent in one `telemetry_delta` at most every 50 ms, keeping only the latest value per field
 6. The Cache is updated before events are emitted. Field-Update events carry the sample that caused them. Consumers mustn't re-read from the cache after receiving an event.
 7. Every registered field can be addressed by its raw identity (node_name:field_name) or its mapped name (field_name), if it exists. Both are unique across all nodes.
+8. Node and field names must not contain `:`, and field names must be unique within a node, across telemetry and parameters. Registration rejects nodes that break these rules. A mapping's `type` must match the kind the node registered.
 
 # Glossary:
 ## Field Identity
@@ -68,8 +69,14 @@ telemetry and telemetry_delta contain only fields registered as telemetry.
 
 # Socket
 
+## Framing
+Every message starts with a 4-byte big-endian length prefix. Incoming messages longer than 1 MiB are rejected.
+
 ## Request Field
  The request field command does not require distinction between requesting the raw/mapped values, as the response will always contain both
+Field get responses are broadcast to every connection, including responses to requests FerroFlow made itself (e.g. from sequences). There are no request IDs.
+## Timestamps
+`prev_timestamp` in `telemetry_delta` is informational only; it is not meant for detecting missed messages.
 ## Reconnection
 After reconnection any Delta buffers are cleared and the data is transmitted from an empty state. 
 
@@ -77,7 +84,7 @@ After reconnection any Delta buffers are cleared and the data is transmitted fro
 Fields can be selected by their qualified raw name(`<node_name>:<field_name>`) or by their mapped name (`<mapped_name>`).
 
 # Database
-All database changes will be made in a future update of FerroFlow. 
+Every field update is stored: telemetry, field get responses and parameter confirmations. Besides the timestamp, node and field IDs, raw field name and value, each row records the node name, mapped name, field kind (`telemetry`/`parameter`), CAN data type and update source, so data stays understandable when node or field IDs change between runs.
 
 # Mapping
 All Failures during mapping must be logged to the user over the console and socket

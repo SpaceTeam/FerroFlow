@@ -20,7 +20,7 @@ pub struct Mapping {
 pub struct MappingEntry {
     pub name: String,
     #[serde(rename = "type")]
-    pub field_type: FieldType,
+    pub field_type: FieldKind,
     pub raw_field: String,
     #[serde(default)]
     pub value: ValueParams,
@@ -79,9 +79,6 @@ fn default_unbounded_max() -> f64 {
 fn default_min_inclusive() -> bool {
     true
 }
-
-/// Backwards-compatible name for the canonical field kind.
-pub type FieldType = FieldKind;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogicalValue {
@@ -640,7 +637,7 @@ value = { slope = 0.0, offset = 0.0 }
                 "ECU".to_string(),
                 vec![super::MappingEntry {
                     name: "x".to_string(),
-                    field_type: super::FieldType::Telemetry,
+                    field_type: super::FieldKind::Telemetry,
                     raw_field: "f".to_string(),
                     value: super::ValueParams {
                         slope: f64::INFINITY,
@@ -667,7 +664,7 @@ value = { slope = 0.0, offset = 0.0 }
                 "ECU".to_string(),
                 vec![super::MappingEntry {
                     name: "x".to_string(),
-                    field_type: super::FieldType::Telemetry,
+                    field_type: super::FieldKind::Telemetry,
                     raw_field: "f".to_string(),
                     value: super::ValueParams {
                         slope: 1.0,
@@ -725,18 +722,18 @@ raw_field = "valve_raw"
         .expect("mapping should parse");
 
         let telemetry = mapping
-            .get_mapping_for_raw_field_name("ECU", "pressure_adc", super::FieldType::Telemetry)
+            .get_mapping_for_raw_field_name("ECU", "pressure_adc", super::FieldKind::Telemetry)
             .expect("telemetry mapping should exist");
         assert_eq!(telemetry.mapping_entry.name, "tank_pressure");
 
         let parameter = mapping
-            .get_mapping_for_raw_field_name("ECU", "valve_raw", super::FieldType::Parameter)
+            .get_mapping_for_raw_field_name("ECU", "valve_raw", super::FieldKind::Parameter)
             .expect("parameter mapping should exist");
         assert_eq!(parameter.mapping_entry.name, "valve_opening");
 
         assert!(
             mapping
-                .get_mapping_for_raw_field_name("ECU", "valve_raw", super::FieldType::Telemetry)
+                .get_mapping_for_raw_field_name("ECU", "valve_raw", super::FieldKind::Telemetry)
                 .is_none()
         );
     }

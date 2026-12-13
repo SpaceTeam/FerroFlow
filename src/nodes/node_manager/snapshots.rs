@@ -1,5 +1,4 @@
-use crate::nodes::mapping::FieldType;
-use crate::nodes::{FieldDescriptor, can_data_value_to_json};
+use crate::nodes::{FieldDescriptor, FieldKind, can_data_value_to_json};
 use anyhow::Result;
 use jiff::Timestamp;
 use liquidcan::payloads::CanDataValue;
@@ -19,7 +18,7 @@ pub struct FieldSnapshot {
     pub name: String,
     pub raw_name: String,
     pub mapped_name: Option<String>,
-    pub kind: FieldType,
+    pub kind: FieldKind,
 }
 
 #[derive(Clone, Debug)]
@@ -66,8 +65,8 @@ impl<'a> NodeManager<'a> {
                 let mut fields = Vec::new();
 
                 for (node_fields, field_type) in [
-                    (&node.telemetry_fields, FieldType::Telemetry),
-                    (&node.parameter_fields, FieldType::Parameter),
+                    (&node.telemetry_fields, FieldKind::Telemetry),
+                    (&node.parameter_fields, FieldKind::Parameter),
                 ] {
                     fields.extend(node_fields.iter().map(|(&id, field)| {
                         // TODO: we should avoid having to look up the mapping every time

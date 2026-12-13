@@ -23,71 +23,24 @@ The lasting rules live in [architecture.md](architecture.md).
 ## Done
 
 - Field identity and lookup: `FieldKey`, `FieldKind`, `FieldSelector`, `FieldDescriptor`. Raw
-  fields can be read, requested and written without a mapping. Mapping lookups respect the field
-  kind.
+  fields can be read, requested and written without a mapping.
 - Socket: live updates use the event's sample; unmapped fields are named `node:field` everywhere;
   telemetry messages contain only telemetry fields; shutdown, reconnect delay, disconnect detection
   and partial writes are fixed; `PROTOCOL.md` matches the code.
 - `chrono` replaced by `jiff`.
-
-## Next steps
-
-Each step is one commit.
-
-### 1. Handle CAN responses correctly
-
-- `FieldGetRes`: check `field_status`. A failed response must not update the cache; it is
-  reported on the console and to the webserver as an `error` message.
-- `ParameterSetConfirmation` (currently ignored): on `Success`, decode the confirmed value with
-  the parameter's registered type, update the cache and emit a field update (logged to the
-  database, sent to the webserver as `parameter_set_confirmation`). `NodeToNodeModification`
-  (another node changed the parameter) is treated the same way, since its value is the
-  parameter's current value. `InvalidParameterID` and `ParameterLocked` don't update the cache and
-  are reported like a failed `FieldGetRes`.
-
-### 2. Reject ambiguous names
-
-- Node registration rejects node names and field names containing `:`, and a field whose name is
-  already used by another field of the same node (telemetry or parameter). Such a node doesn't
-  finish registering; the error goes to the console and the webserver.
-- Mapping files reject `:` in node names, raw field names and mapped names.
-- Since raw names are now unique per node, looking up a field by raw name no longer depends on its
-  kind. A mapping whose `type` doesn't match the kind the node registered is reported as an error
-  when it is used.
-
-### 3. One central update path with a typed event
-
-- Route telemetry group updates, field get responses and parameter confirmations through one
-  function that decodes the value, stores it and emits the update event.
-- Replace the database-shaped `Event::NodeFieldUpdated(FieldLog, …)` with a typed field-update
-  event: the field's metadata (key, node name, raw and mapped name, kind, data type), timestamp,
-  decoded value and source. The database worker builds its `FieldLog` from that event, so
-  `events` no longer depends on `db`.
-
-### 4. Store field metadata in the database
-
-- A new migration adds `node_name`, `mapped_name`, `data_type`, `field_kind` and `source` columns
-  to `field_logs`, so the data can be understood in Grafana without knowing the node and field IDs
-  of a particular run. Every source is stored: telemetry, field get responses and parameter
-  confirmations.
-
-### 5. Batch socket updates
-
-- Keep the latest sample per field in the socket worker and send one `telemetry_delta` per
-  interval (50 ms), using a fixed deadline so constant traffic can't postpone a flush.
-- Clear pending updates on reconnect and when a full `telemetry` message is sent.
-
-### 6. 4-byte length prefix
-
-- Socket messages and the CLI switch from a 2-byte to a 4-byte big-endian length prefix, which
-  removes the 64 KiB limit. This is a breaking change for the webserver. Incoming messages over
-  1 MiB are rejected, so a corrupt length can't make FerroFlow allocate huge buffers.
-
-### 7. Cleanups
-
-- Derive an event's `EventKind` from `&Event` instead of cloning every event for every listener.
-- Remove the unused `ValueRepresentation` and the `FieldType` alias (use `FieldKind`).
-- Record the decisions below in `architecture.md`.
+- CAN responses: failed field get responses no longer update the cache, and parameter set
+  confirmations are handled. Both report problems to the console and the webserver.
+- Names: registration rejects `:` in node and field names and duplicate field names within a node;
+  mapping files reject `:` too. A mapping whose `type` doesn't match the registered kind fails
+  with a clear error.
+- One central update path (`NodeManager::apply_field_sample`) and a typed
+  `Event::FieldUpdated(Arc<FieldUpdate>)`; the database builds its rows from it, so `events` no
+  longer depends on `db`.
+- The database stores node name, mapped name, field kind, data type and source with every value.
+- Telemetry deltas are batched per connection (50 ms, latest value per field).
+- Socket messages use a 4-byte length prefix.
+- Cleanups: `EventKind` is derived from `&Event`; `ValueRepresentation` and the `FieldType` alias
+  are gone; the decisions are recorded in `architecture.md`.
 
 ## Deferred
 
@@ -102,12 +55,12 @@ Each step is one commit.
 
 ## Decisions
 
-- Socket messages use a 4-byte length prefix (step 6).
-- The database stores every update source and the field metadata listed in step 4.
+- Socket messages use a 4-byte length prefix.
+- The database stores every update source, together with the field's metadata.
 - `field_get_response` messages stay broadcasts; there are no request IDs.
 - `prev_timestamp` is informational only.
 - Node and field names must not contain `:`, and field names must be unique within a node, even
-  between telemetry and parameters (step 2).
+  between telemetry and parameters.
 
 ## Open questions
 
