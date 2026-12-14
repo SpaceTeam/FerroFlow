@@ -1,4 +1,8 @@
-use std::{collections::HashMap, sync::RwLock};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, RwLock},
+    time::Instant,
+};
 
 use dashmap::DashMap;
 use jiff::Timestamp;
@@ -12,6 +16,8 @@ pub struct CanNode {
     pub values: DashMap<u8, (Timestamp, CanDataValue)>,
     pub latest_heartbeat_sent: RwLock<Option<(Timestamp, u32)>>,
     pub latest_heartbeat_received: RwLock<Option<(Timestamp, u32)>>,
+    /// When FerroFlow last reported that this node answered a heartbeat request twice.
+    pub last_duplicate_heartbeat_report: Mutex<Option<Instant>>,
 }
 
 impl CanNode {
@@ -24,6 +30,7 @@ impl CanNode {
             values: DashMap::new(),
             latest_heartbeat_sent: RwLock::new(None),
             latest_heartbeat_received: RwLock::new(None),
+            last_duplicate_heartbeat_report: Mutex::new(None),
         }
     }
 

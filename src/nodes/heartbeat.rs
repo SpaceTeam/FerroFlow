@@ -77,8 +77,21 @@ pub fn handle_heartbeat_res(
         .latest_heartbeat_received
         .write()
         .map_err(|error| anyhow!("RwLock was poisoned: {}", error))?;
-
+    // Each request is answered once. The same answer arriving twice almost certainly means two
+    // boards are using this node ID. Not every such case shows up here: identical answers sent at
+    // exactly the same time merge into one frame on the bus.
+    let answered_twice = latest_heartbeat.is_some_and(|(_, counter)| counter == payload.counter);
     *latest_heartbeat = Some((timestamp, payload.counter));
+    drop(latest_heartbeat);
+
+    if answered_twice && node.duplicate_heartbeat_report_due(Instant::now()) {
+        let message = format!(
+            "node {node_id} ({}) sent the same heartbeat answer ({}) twice; two boards may be \
+             using node ID {node_id}",
+            node.registration_info.device_name, payload.counter
+        );
+        return Err(node_manager.report_node_error(node_id, None, message));
+    }
 
     Ok(())
 }
@@ -140,7 +153,25 @@ fn dispatch_heartbeat_requests(
     Ok(())
 }
 
+/// How often a node answering heartbeat requests twice is reported, at most.
+const DUPLICATE_HEARTBEAT_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
 impl CanNode {
+    /// Whether a duplicate heartbeat answer of this node should be reported now, at most once per
+    /// `DUPLICATE_HEARTBEAT_REPORT_INTERVAL`. Records the report if so.
+    fn duplicate_heartbeat_report_due(&self, now: Instant) -> bool {
+        let Ok(mut last_report) = self.last_duplicate_heartbeat_report.lock() else {
+            return false;
+        };
+        if last_report
+            .is_some_and(|last| now.duration_since(last) < DUPLICATE_HEARTBEAT_REPORT_INTERVAL)
+        {
+            return false;
+        }
+        *last_report = Some(now);
+        true
+    }
+
     /// The number of heartbeat requests this node hasn't answered yet.
     pub(super) fn unanswered_heartbeats(&self) -> u32 {
         let latest_sent = self.latest_heartbeat_sent.read().map_or(None, |sent| *sent);
@@ -272,6 +303,51 @@ mod tests {
         // A node answering with 0 or with a counter ahead of the last request must not overflow.
         assert_eq!(unanswered_heartbeat_count(Some((at, 4)), Some((at, 0))), 5);
         assert_eq!(unanswered_heartbeat_count(Some((at, 4)), Some((at, 9))), 0);
+    }
+
+    #[test]
+    fn duplicate_heartbeat_answers_are_reported() {
+        let dispatcher = events::EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        register_test_node(&manager, 5);
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![events::EventKind::NodeError], "test-listener");
+        let message_id = CanMessageId::new().with_sender_id(5);
+
+        handle_heartbeat_res(&manager, message_id, HeartbeatPayload { counter: 1 }).unwrap();
+        handle_heartbeat_res(&manager, message_id, HeartbeatPayload { counter: 2 })
+            .expect("a new answer is not a duplicate");
+        let error = handle_heartbeat_res(&manager, message_id, HeartbeatPayload { counter: 2 })
+            .expect_err("the same answer twice should be reported");
+        assert!(
+            format!("{error:#}").contains("two boards may be using node ID 5"),
+            "{error:#}"
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Ok(events::Event::NodeError {
+                node_id: 5,
+                field_id: None,
+                ..
+            })
+        ));
+
+        // Further duplicates within the report interval are not reported again.
+        handle_heartbeat_res(&manager, message_id, HeartbeatPayload { counter: 2 }).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+    }
+
+    #[test]
+    fn duplicate_heartbeat_reports_are_rate_limited() {
+        let dispatcher = events::EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        register_test_node(&manager, 5);
+        let node = manager.get_nodes().get(&5).unwrap();
+        let start = Instant::now();
+
+        assert!(node.duplicate_heartbeat_report_due(start));
+        assert!(!node.duplicate_heartbeat_report_due(start + Duration::from_secs(1)));
+        assert!(node.duplicate_heartbeat_report_due(start + DUPLICATE_HEARTBEAT_REPORT_INTERVAL));
     }
 
     #[test]

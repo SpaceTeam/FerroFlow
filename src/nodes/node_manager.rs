@@ -513,7 +513,7 @@ impl<'a> NodeManager<'a> {
 
     /// Reports a problem with a node to the webserver and returns it as an error, so the CAN
     /// message handler also logs it to the console.
-    fn report_node_error(
+    pub(super) fn report_node_error(
         &self,
         node_id: u8,
         field_id: Option<u8>,
