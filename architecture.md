@@ -10,7 +10,7 @@
    - Sockets: Telemetry values are accumulated and sent in one `telemetry_delta` at most every 50 ms, keeping only the latest value per field
 6. The Cache is updated before events are emitted. Field-Update events carry the sample that caused them. Consumers mustn't re-read from the cache after receiving an event.
 7. Every registered field can be addressed by its raw identity (node_name:field_name) or its mapped name (field_name), if it exists. Both are unique across all nodes.
-8. Node and field names must not contain `:`, and field names must be unique within a node, across telemetry and parameters. Registration rejects nodes that break these rules. A mapping's `type` must match the kind the node registered.
+8. Node and field names must not contain `:`, node names must be unique across nodes, and field names must be unique within a node, across telemetry and parameters. Registration rejects nodes that break these rules. A mapping's `type` must match the kind the node registered.
 
 # Glossary:
 ## Field Identity
@@ -58,6 +58,8 @@ telemetry and telemetry_delta contain only fields registered as telemetry.
 
 # Node liveness
 FerroFlow sends heartbeat requests to every registered node, backing off exponentially while they go unanswered (see `heartbeat` in `config.example.yml`). After `max_unanswered` unanswered requests the node is removed; the webserver gets a `nodes` update and an `error` message. A node that comes back simply registers again.
+
+A node that announces a name already used by a node with a different ID is rejected and reported.
 
 # Parameters
 Nodes don't send parameter values on their own, so FerroFlow requests all parameters of a node as soon as it finishes registering. The socket sends the latest parameter values as a `parameters` message at connection and on request; changes arrive as `field_get_response` and `parameter_set_confirmation` messages.

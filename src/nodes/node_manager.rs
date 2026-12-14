@@ -107,19 +107,19 @@ impl<'a> NodeManager<'a> {
         let device_name: String = node_info_res.device_name.into();
 
         if device_name.contains(':') {
-            // Drop any earlier registration attempt, so this node's field registrations are
-            // rejected as well.
-            self.registering_nodes
-                .lock()
-                .map_err(|e| anyhow!("Mutex was poisoned: {}", e))?
-                .remove(&node_id);
-            return Err(self.report_node_error(
-                node_id,
-                None,
-                format!(
-                    "rejected node {node_id} named '{device_name}': node names must not contain ':'"
-                ),
-            ));
+            let message = format!(
+                "rejected node {node_id} named '{device_name}': node names must not contain ':'"
+            );
+            return Err(self.reject_node(node_id, message));
+        }
+
+        // Raw names (`node:field`) are only unique if node names are. A node that reports the same name as another node is rejected.
+        if let Some(other_id) = self.node_id_using_name(&device_name, node_id)? {
+            let message = format!(
+                "rejected node {node_id}: the name '{device_name}' is already used by node \
+                 {other_id}"
+            );
+            return Err(self.reject_node(node_id, message));
         }
 
         let registration_info = RegistrationInfo {
@@ -543,6 +543,44 @@ impl<'a> NodeManager<'a> {
             message,
         });
         true
+    }
+
+    /// Rejects a node's registration: forgets any (partial) registration of it and reports
+    /// `message`.
+    fn reject_node(&self, node_id: u8, message: String) -> anyhow::Error {
+        if let Ok(mut registering_nodes) = self.registering_nodes.lock() {
+            registering_nodes.remove(&node_id);
+        }
+        // The node announced a new identity, so an older registration of it is gone. Keeping it
+        // would decode the node's new messages with its old field definitions.
+        if self.can_nodes.remove(&node_id).is_some() {
+            self.event_dispatcher
+                .dispatch(events::Event::NodeListUpdated);
+        }
+        self.report_node_error(node_id, None, message)
+    }
+
+    /// Returns the ID of another node, registered or still registering, that uses `name`.
+    fn node_id_using_name(&self, name: &str, except_node_id: u8) -> Result<Option<u8>> {
+        let registered = self
+            .can_nodes
+            .iter()
+            .find(|node| {
+                *node.key() != except_node_id && node.registration_info.device_name == name
+            })
+            .map(|node| *node.key());
+        if registered.is_some() {
+            return Ok(registered);
+        }
+
+        let registering_nodes = self
+            .registering_nodes
+            .lock()
+            .map_err(|e| anyhow!("Mutex was poisoned: {}", e))?;
+        Ok(registering_nodes
+            .iter()
+            .find(|&(&id, node)| id != except_node_id && node.registration_info.device_name == name)
+            .map(|(&id, _)| id))
     }
 
     pub fn get_nodes(&self) -> &DashMap<u8, CanNode> {
@@ -972,6 +1010,73 @@ raw_field = "valve_raw"
             "the rejected node must not be registering"
         );
         assert!(manager.get_nodes().is_empty());
+    }
+
+    #[test]
+    fn registration_rejects_a_name_used_by_another_node() {
+        for holder_is_registered in [true, false] {
+            let dispatcher = EventDispatcher::new();
+            let (tx, rx) = mpsc::channel();
+            dispatcher.subscribe(tx, vec![EventKind::NodeError], "test-listener");
+            let manager = NodeManager::new(&dispatcher, Mapping::default());
+            // Without fields, node 5 finishes registering right away; with one, it is still
+            // registering.
+            let telemetry_count = if holder_is_registered { 0 } else { 1 };
+            announce_node(&manager, 5, "ECU", telemetry_count, 0).unwrap();
+
+            let error = announce_node(&manager, 6, "ECU", 0, 0)
+                .expect_err("a name used by another node should be rejected");
+            assert!(
+                format!("{error:#}").contains("already used by node 5"),
+                "{error:#}"
+            );
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(200)).unwrap(),
+                Event::NodeError {
+                    node_id: 6,
+                    field_id: None,
+                    ..
+                }
+            ));
+            assert!(manager.get_nodes().get(&6).is_none());
+        }
+    }
+
+    #[test]
+    fn same_node_announcing_its_name_again_is_not_a_duplicate() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        announce_node(&manager, 5, "ECU", 0, 0).expect("a node may register again");
+        assert_eq!(manager.get_nodes().len(), 1);
+    }
+
+    #[test]
+    fn rejected_node_can_register_once_the_name_is_free() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        announce_node(&manager, 6, "ECU", 0, 0).unwrap_err();
+
+        // With a threshold of 0, any node counts as unresponsive.
+        assert!(manager.remove_unresponsive_node(5, 0));
+
+        announce_node(&manager, 6, "ECU", 0, 0).expect("the name is free now");
+        assert!(manager.get_nodes().get(&6).is_some());
+    }
+
+    #[test]
+    fn registered_node_announcing_a_taken_name_is_removed() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "A", 0, 0).unwrap();
+        announce_node(&manager, 6, "B", 0, 0).unwrap();
+
+        announce_node(&manager, 5, "B", 0, 0).expect_err("'B' is taken by node 6");
+
+        // Node 5 gave up its old identity, so it must not stay registered as "A".
+        assert!(manager.get_nodes().get(&5).is_none());
+        assert!(manager.get_nodes().get(&6).is_some());
     }
 
     #[test]

@@ -260,7 +260,7 @@ Sent when a node confirms a parameter write, whether requested with `set_paramet
 
 ### Error
 
-Sent when a command could not be processed, for example because it is malformed or references an unknown field. Also sent when a node rejects a parameter write or cannot return a requested field, and when a node is removed because it stopped responding.
+Sent when a command could not be processed, for example because it is malformed or references an unknown field. Also sent when a node rejects a parameter write or cannot return a requested field, when a node is removed because it stopped responding, and when FerroFlow rejects a node's registration (e.g. because another node already uses its name).
 
 ```json
 {

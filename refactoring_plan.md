@@ -45,6 +45,9 @@ The lasting rules live in [architecture.md](architecture.md).
   socket sends a `parameters` snapshot at connection and on `get_parameters`.
 - `telemetry` and `telemetry_delta` messages carry a per-connection sequence number instead of
   `prev_timestamp`.
+- PR 20 (heartbeat backoff, removal of unresponsive nodes) is merged; removal goes through
+  `NodeManager` and is reported to the webserver.
+- Duplicate node names are rejected.
 
 ## Deferred
 
@@ -67,9 +70,5 @@ The lasting rules live in [architecture.md](architecture.md).
 - Parameter values are sent in their own `parameters` message; `telemetry` stays telemetry-only.
 - Node and field names must not contain `:`, and field names must be unique within a node, even
   between telemetry and parameters.
-
-## Open questions
-
-- **Duplicate node names.** Two nodes with different IDs but the same name make `node:field`
-  ambiguous. Rejecting the second one would block a board that was replaced and came back on a
-  different ID, until FerroFlow restarts, unless offline nodes are removed first.
+- A node announcing a name that another node ID uses is rejected rather than replacing it, so
+  commands never go to the wrong board; it is asked to register again once the name is free.
