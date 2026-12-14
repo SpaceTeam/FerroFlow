@@ -229,11 +229,11 @@ fn test_node_is_removed_when_heartbeat_responses_stop() {
 
         // first heartbeat at ~1s, then backoff to 2s, then 4s, then node removal after 3 unanswered heartbeats
         let (first_heartbeat_at, first_counter) =
-            wait_for_heartbeat_request(&heartbeat_rx, Duration::from_secs(1100));
+            wait_for_heartbeat_request(&heartbeat_rx, Duration::from_millis(1100));
         let (second_heartbeat_at, second_counter) =
-            wait_for_heartbeat_request(&heartbeat_rx, Duration::from_secs(2100));
+            wait_for_heartbeat_request(&heartbeat_rx, Duration::from_millis(2100));
         let (third_heartbeat_at, third_counter) =
-            wait_for_heartbeat_request(&heartbeat_rx, Duration::from_secs(4100));
+            wait_for_heartbeat_request(&heartbeat_rx, Duration::from_millis(4100));
 
         assert_eq!(
             second_counter,

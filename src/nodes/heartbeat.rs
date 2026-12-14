@@ -166,11 +166,13 @@ fn unanswered_heartbeat_count(
         return 0;
     };
 
-    match latest_received {
-        // Nodes respond to heartbeat requests with the counter incremented by 1.
-        Some((_, received_counter)) => sent_counter - (received_counter - 1),
-        None => sent_counter + 1,
-    }
+    // Nodes respond to heartbeat requests with the counter incremented by 1. Saturating
+    // arithmetic keeps an unexpected counter in a response (0, or ahead of the last request)
+    // from overflowing.
+    let answered_up_to = latest_received.map_or(0, |(_, received_counter)| received_counter);
+    sent_counter
+        .saturating_add(1)
+        .saturating_sub(answered_up_to)
 }
 
 pub fn interval_after_unanswered(
@@ -249,6 +251,18 @@ mod tests {
         *sent_at = clock::now()
             .checked_sub(SignedDuration::from_secs(seconds))
             .unwrap();
+    }
+
+    #[test]
+    fn unanswered_heartbeat_count_handles_unexpected_counters() {
+        let at = Timestamp::UNIX_EPOCH;
+        assert_eq!(unanswered_heartbeat_count(None, None), 0);
+        assert_eq!(unanswered_heartbeat_count(Some((at, 0)), None), 1);
+        assert_eq!(unanswered_heartbeat_count(Some((at, 4)), Some((at, 5))), 0);
+        assert_eq!(unanswered_heartbeat_count(Some((at, 4)), Some((at, 3))), 2);
+        // A node answering with 0 or with a counter ahead of the last request must not overflow.
+        assert_eq!(unanswered_heartbeat_count(Some((at, 4)), Some((at, 0))), 5);
+        assert_eq!(unanswered_heartbeat_count(Some((at, 4)), Some((at, 9))), 0);
     }
 
     #[test]
