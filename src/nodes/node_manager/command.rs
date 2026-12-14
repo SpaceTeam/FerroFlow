@@ -15,7 +15,12 @@ impl NodeManager<'_> {
     /// The response is processed asynchronously by the normal CAN message handler.
     pub fn request_value(&self, selector: &FieldSelector) -> Result<()> {
         let key = self.resolve_field_key(selector)?;
+        self.request_field_value(key);
+        Ok(())
+    }
 
+    /// Sends a `FieldGetReq` for a field that is known to be registered.
+    pub(super) fn request_field_value(&self, key: FieldKey) {
         self.event_dispatcher
             .dispatch(events::Event::SendCanMessage {
                 receiver_node_id: key.node_id,
@@ -25,8 +30,6 @@ impl NodeManager<'_> {
                     },
                 },
             });
-
-        Ok(())
     }
 
     /// Writes a mapped parameter value.

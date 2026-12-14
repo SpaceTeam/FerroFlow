@@ -869,9 +869,11 @@ mod tests {
         let (_client, mut server) = tcp_pair();
         let dispatcher = EventDispatcher::new();
         let (tx, rx) = mpsc::channel();
-        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "socket-test");
         let manager = NodeManager::new(&dispatcher, test_mapping());
         register_test_node(&manager);
+        // Subscribe after registering, so the parameter requests sent on registration are not
+        // mistaken for messages caused by the command.
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "socket-test");
         let mut state = ConnectionState::new(0);
 
         handle_command(
@@ -904,9 +906,11 @@ mod tests {
         let (_client, mut server) = tcp_pair();
         let dispatcher = EventDispatcher::new();
         let (tx, rx) = mpsc::channel();
-        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "socket-test");
         let manager = NodeManager::new(&dispatcher, test_mapping());
         register_test_node(&manager);
+        // Subscribe after registering, so the parameter requests sent on registration are not
+        // mistaken for messages caused by the command.
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "socket-test");
         let mut state = ConnectionState::new(0);
 
         handle_command(

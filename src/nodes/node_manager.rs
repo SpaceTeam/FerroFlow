@@ -567,10 +567,21 @@ impl<'a> NodeManager<'a> {
         &self.can_nodes
     }
 
+    /// Makes a fully registered node available and asks it for the values of all its parameters.
+    ///
+    /// Nodes only send telemetry on their own, so without this FerroFlow wouldn't know a parameter's
+    /// value until someone requested or changed it.
     fn complete_node_registration(&self, node_id: u8, node: CanNode) {
+        let mut parameter_ids: Vec<u8> = node.parameter_fields.keys().copied().collect();
+        parameter_ids.sort_unstable();
+
         self.can_nodes.insert(node_id, node);
         self.event_dispatcher
             .dispatch(events::Event::NodeListUpdated);
+
+        for field_id in parameter_ids {
+            self.request_field_value(FieldKey { node_id, field_id });
+        }
     }
 
     /// Takes a raw or mapped field name and returns its numeric value.
@@ -1009,6 +1020,59 @@ raw_field = "valve_raw"
                 }
             ));
         }
+    }
+
+    #[test]
+    fn completed_registration_requests_all_parameter_values() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(
+            tx,
+            vec![EventKind::SendCanMessage, EventKind::NodeListUpdated],
+            "test-listener",
+        );
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+
+        announce_node(&manager, 5, "ECU", 1, 2).unwrap();
+        register_field(&manager, 5, 21, "valve_b", false).unwrap();
+        register_field(&manager, 5, 20, "valve_a", false).unwrap();
+        register_field(&manager, 5, 10, "pressure", true).unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing should be requested before registration completes"
+        );
+
+        let field_ids: &[u8] = &[10];
+        manager
+            .handle_telemetry_group_definition(
+                message_from_node(5),
+                TelemetryGroupDefinitionPayload {
+                    group_id: 1,
+                    field_ids: field_ids.try_into().unwrap(),
+                },
+            )
+            .unwrap();
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) {
+            events.push(event);
+        }
+        assert!(matches!(events[0], Event::NodeListUpdated));
+        let requested: Vec<(u8, u8)> = events[1..]
+            .iter()
+            .map(|event| match event {
+                Event::SendCanMessage {
+                    receiver_node_id,
+                    message: CanMessage::FieldGetReq { payload },
+                } => (*receiver_node_id, payload.field_id),
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            requested,
+            vec![(5, 20), (5, 21)],
+            "only parameters are requested"
+        );
     }
 
     #[test]
