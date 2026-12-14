@@ -13,6 +13,7 @@ use crate::{
     events::{self, EventKind},
 };
 
+use super::can_node::CanNode;
 use super::node_manager::NodeManager;
 
 pub fn spawn_heartbeat_thread<'a>(
@@ -108,7 +109,7 @@ fn dispatch_heartbeat_requests(
             unanswered_heartbeat_count(latest_sent, latest_heartbeat_received);
 
         if unanswered_heartbeats >= heartbeat_config.max_unanswered {
-            expired_nodes.push((node_id, unanswered_heartbeats));
+            expired_nodes.push(node_id);
             continue;
         }
 
@@ -132,15 +133,23 @@ fn dispatch_heartbeat_requests(
         });
     }
 
-    for (node_id, unanswered_heartbeats) in expired_nodes {
-        if node_manager.get_nodes().remove(&node_id).is_some() {
-            eprintln!(
-                "Removing CAN node {node_id}: {unanswered_heartbeats} unanswered heartbeat requests"
-            );
-        }
+    for node_id in expired_nodes {
+        node_manager.remove_unresponsive_node(node_id, heartbeat_config.max_unanswered);
     }
 
     Ok(())
+}
+
+impl CanNode {
+    /// The number of heartbeat requests this node hasn't answered yet.
+    pub(super) fn unanswered_heartbeats(&self) -> u32 {
+        let latest_sent = self.latest_heartbeat_sent.read().map_or(None, |sent| *sent);
+        let latest_received = self
+            .latest_heartbeat_received
+            .read()
+            .map_or(None, |received| *received);
+        unanswered_heartbeat_count(latest_sent, latest_received)
+    }
 }
 
 fn heartbeat_is_due(
@@ -300,6 +309,15 @@ mod tests {
 
         let manager = NodeManager::new(&dispatcher, Mapping::default());
         register_test_node(&manager, 5);
+        let (node_tx, node_rx) = mpsc::channel();
+        dispatcher.subscribe(
+            node_tx,
+            vec![
+                events::EventKind::NodeListUpdated,
+                events::EventKind::NodeError,
+            ],
+            "node-listener",
+        );
 
         let config = test_heartbeat_config();
 
@@ -321,6 +339,44 @@ mod tests {
         dispatch_heartbeat_requests(&manager, &dispatcher, &config).unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
         assert!(manager.get_nodes().get(&5).is_none());
+
+        // The webserver learns about the removal.
+        assert!(matches!(
+            node_rx.recv_timeout(Duration::from_millis(50)),
+            Ok(events::Event::NodeListUpdated)
+        ));
+        match node_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(events::Event::NodeError {
+                node_id: 5,
+                field_id: None,
+                message,
+            }) => assert!(message.contains("unanswered"), "{message}"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn node_that_registered_again_is_not_removed() {
+        let dispatcher = events::EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        register_test_node(&manager, 5);
+        dispatcher.subscribe(
+            tx,
+            vec![
+                events::EventKind::NodeListUpdated,
+                events::EventKind::NodeError,
+            ],
+            "node-listener",
+        );
+
+        // The check runs on the node registered at the moment of removal; a freshly registered
+        // node has no unanswered heartbeats.
+        let removed = manager.remove_unresponsive_node(5, 1);
+
+        assert!(!removed);
+        assert!(manager.get_nodes().get(&5).is_some());
+        assert!(rx.try_recv().is_err(), "nothing should be reported");
     }
 
     #[test]

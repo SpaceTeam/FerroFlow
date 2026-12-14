@@ -183,7 +183,7 @@ See [Sequence Numbers](#sequence-numbers) for detecting missed deltas.
 
 ### Nodes
 
-Sent at connection, whenever the registered node list changes, and on request.
+Sent at connection, whenever the registered node list changes (a node finishes registering, or is removed because it stopped responding to heartbeats), and on request.
 
 ```json
 {
@@ -260,7 +260,7 @@ Sent when a node confirms a parameter write, whether requested with `set_paramet
 
 ### Error
 
-Sent when a command could not be processed, for example because it is malformed or references an unknown field. Also sent when a node rejects a parameter write or cannot return a requested field.
+Sent when a command could not be processed, for example because it is malformed or references an unknown field. Also sent when a node rejects a parameter write or cannot return a requested field, and when a node is removed because it stopped responding.
 
 ```json
 {

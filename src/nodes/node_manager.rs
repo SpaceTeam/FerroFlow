@@ -514,6 +514,37 @@ impl<'a> NodeManager<'a> {
         }
     }
 
+    /// Removes a node with at least `max_unanswered` unanswered heartbeat requests and tells the
+    /// webserver.
+    ///
+    /// Returns whether the node was removed.
+    pub(super) fn remove_unresponsive_node(&self, node_id: u8, max_unanswered: u32) -> bool {
+        let mut unanswered = 0;
+
+        // Check the number of unanswered heartbeats in DashMap::remove_if,
+        // so we avoid a race where e.g. the node answered a heartbeat in the meantime.
+        let Some((_, node)) = self.can_nodes.remove_if(&node_id, |_, node| {
+            unanswered = node.unanswered_heartbeats();
+            unanswered >= max_unanswered
+        }) else {
+            return false;
+        };
+
+        let message = format!(
+            "removed node {node_id} ({}): {unanswered} heartbeat requests went unanswered",
+            node.registration_info.device_name
+        );
+        eprintln!("{message}");
+        self.event_dispatcher
+            .dispatch(events::Event::NodeListUpdated);
+        self.event_dispatcher.dispatch(events::Event::NodeError {
+            node_id,
+            field_id: None,
+            message,
+        });
+        true
+    }
+
     pub fn get_nodes(&self) -> &DashMap<u8, CanNode> {
         &self.can_nodes
     }
