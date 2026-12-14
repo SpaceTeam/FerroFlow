@@ -78,8 +78,8 @@ Every message starts with a 4-byte big-endian length prefix. Incoming messages l
 ## Request Field
  The request field command does not require distinction between requesting the raw/mapped values, as the response will always contain both
 Field get responses are broadcast to every connection, including responses to requests FerroFlow made itself (e.g. from sequences). There are no request IDs.
-## Timestamps
-`prev_timestamp` in `telemetry_delta` is informational only; it is not meant for detecting missed messages.
+## Sequence numbers
+Each connection numbers its `telemetry` and `telemetry_delta` messages consecutively, starting at 0 with the first `telemetry` message. A client that sees a gap in the numbers has missed a delta and should request a full `telemetry` message.
 ## Reconnection
 After reconnection any Delta buffers are cleared and the data is transmitted from an empty state. 
 

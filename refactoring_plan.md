@@ -43,6 +43,8 @@ The lasting rules live in [architecture.md](architecture.md).
   are gone; the decisions are recorded in `architecture.md`.
 - Parameter values: FerroFlow requests every parameter once a node finishes registering, and the
   socket sends a `parameters` snapshot at connection and on `get_parameters`.
+- `telemetry` and `telemetry_delta` messages carry a per-connection sequence number instead of
+  `prev_timestamp`.
 
 ## Deferred
 
@@ -60,7 +62,8 @@ The lasting rules live in [architecture.md](architecture.md).
 - Socket messages use a 4-byte length prefix.
 - The database stores every update source, together with the field's metadata.
 - `field_get_response` messages stay broadcasts; there are no request IDs.
-- `prev_timestamp` is informational only.
+- `telemetry` and `telemetry_delta` messages carry a per-connection sequence number (replacing
+  `prev_timestamp`), so clients can detect missed deltas.
 - Parameter values are sent in their own `parameters` message; `telemetry` stays telemetry-only.
 - Node and field names must not contain `:`, and field names must be unique within a node, even
   between telemetry and parameters.

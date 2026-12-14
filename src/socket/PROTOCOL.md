@@ -22,6 +22,12 @@ All timestamps are milliseconds since the Unix epoch.
 - The `timestamp` of a field value is when FerroFlow received that value.
 - The `timestamp` of a `telemetry` or `telemetry_delta` message is when FerroFlow generated the message.
 
+## Sequence Numbers
+
+`telemetry` and `telemetry_delta` messages carry a `sequence` number. On each connection, the first `telemetry` message has sequence 0, and every following `telemetry` or `telemetry_delta` message has the previous message's sequence plus one.
+
+A `telemetry` message replaces the client's telemetry state, whatever its sequence number. A `telemetry_delta` applies only on top of the message with the sequence number right before it: if a client receives a delta with any other sequence number, it has missed an update and should send `get_telemetry`. After reconnecting, numbering starts at 0 again.
+
 ## Field References
 
 Fields can be referenced by either their mapped name or their raw name.
@@ -80,6 +86,7 @@ Sent at connection and on request. Contains the latest cached value of every tel
 {
     "type": "telemetry",
     "content": {
+        "sequence": 0,
         "timestamp": 1710000000000,
         "nodes": [
             {
@@ -143,13 +150,13 @@ FerroFlow requests all parameters of a node as soon as the node finishes registe
 ### TelemetryDelta
 
 Sent while telemetry values change, at most once every 50 ms. Contains the latest value of each field that changed since the previous `telemetry` or `telemetry_delta` message sent on the connection; intermediate values within that interval are not sent (the database still stores every value).
-`prev_timestamp` is the `timestamp` of that previous message. It is informational only, not meant for detecting missed messages.
+See [Sequence Numbers](#sequence-numbers) for detecting missed deltas.
 
 ```json
 {
   "type": "telemetry_delta",
   "content": {
-    "prev_timestamp": 1710000000000,
+    "sequence": 1,
     "timestamp": 1710000000020,
     "nodes": [
       {
