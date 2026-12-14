@@ -41,6 +41,8 @@ The lasting rules live in [architecture.md](architecture.md).
 - Socket messages use a 4-byte length prefix.
 - Cleanups: `EventKind` is derived from `&Event`; `ValueRepresentation` and the `FieldType` alias
   are gone; the decisions are recorded in `architecture.md`.
+- Parameter values: FerroFlow requests every parameter once a node finishes registering, and the
+  socket sends a `parameters` snapshot at connection and on `get_parameters`.
 
 ## Deferred
 
@@ -59,17 +61,12 @@ The lasting rules live in [architecture.md](architecture.md).
 - The database stores every update source, together with the field's metadata.
 - `field_get_response` messages stay broadcasts; there are no request IDs.
 - `prev_timestamp` is informational only.
+- Parameter values are sent in their own `parameters` message; `telemetry` stays telemetry-only.
 - Node and field names must not contain `:`, and field names must be unique within a node, even
   between telemetry and parameters.
 
 ## Open questions
 
-- **Parameter values for the frontend.** A frontend that shows parameters (valve states,
-  setpoints, modes) needs their current values after it connects. Today it only gets them from
-  `field_get_response` and `parameter_set_confirmation`, and nodes don't broadcast parameters, so
-  FerroFlow often doesn't know them either. Option: request every parameter once a node finishes
-  registering, and send parameter values in their own full-snapshot message (or extend
-  `telemetry` to all fields with a `type`).
 - **Duplicate node names.** Two nodes with different IDs but the same name make `node:field`
   ambiguous. Rejecting the second one would block a board that was replaced and came back on a
   different ID, until FerroFlow restarts, unless offline nodes are removed first.

@@ -56,6 +56,9 @@ Logical values are defined in the mapping configuration and can be used to categ
 # Telemetry
 telemetry and telemetry_delta contain only fields registered as telemetry.
 
+# Parameters
+Nodes don't send parameter values on their own, so FerroFlow requests all parameters of a node as soon as it finishes registering. The socket sends the latest parameter values as a `parameters` message at connection and on request; changes arrive as `field_get_response` and `parameter_set_confirmation` messages.
+
 # Field Update Behaviour
 
 | Input                               | Update latest cache? | Domain value event? | Socket telemetry delta? | Database? | Error Message?         |                                                                                                                      

@@ -22,7 +22,7 @@ use crate::{
     events::{self, Event, EventKind},
     nodes::{
         FieldKey, FieldSelector, FieldUpdate, FieldUpdateSource, FieldValueSnapshot, NodeManager,
-        NodeTelemetrySnapshot,
+        NodeValuesSnapshot,
     },
 };
 
@@ -197,6 +197,7 @@ fn connected_socket_worker(
     let mut state = ConnectionState::new(clock::now().as_millisecond());
     send_nodes_message(stream, node_manager)?;
     send_telemetry_message(stream, node_manager, state.last_telemetry_timestamp)?;
+    send_parameters_message(stream, node_manager)?;
 
     loop {
         let wait = state
@@ -296,16 +297,16 @@ fn send_telemetry_delta(
         return Ok(());
     }
 
-    let mut nodes: Vec<NodeTelemetrySnapshot> = Vec::new();
+    let mut nodes: Vec<NodeValuesSnapshot> = Vec::new();
     for update in updates {
         let field = field_value_snapshot(node_manager, &update);
         // Updates are sorted by node, so a node's fields are consecutive.
         match nodes.last_mut() {
-            Some(node) if node.id == update.field.key.node_id => node.telemetry.push(field),
-            _ => nodes.push(NodeTelemetrySnapshot {
+            Some(node) if node.id == update.field.key.node_id => node.values.push(field),
+            _ => nodes.push(NodeValuesSnapshot {
                 id: update.field.key.node_id,
                 name: update.field.node_name.clone(),
-                telemetry: vec![field],
+                values: vec![field],
             }),
         }
     }
@@ -361,6 +362,7 @@ fn handle_command(
             Ok(())
         }
         "get_nodes" => send_nodes_message(stream, node_manager),
+        "get_parameters" => send_parameters_message(stream, node_manager),
         "get_telemetry" => {
             let timestamp = clock::now().as_millisecond();
             send_telemetry_message(stream, node_manager, timestamp)?;
@@ -419,21 +421,44 @@ fn send_telemetry_message(
     )
 }
 
-fn telemetry_nodes_from_snapshots(
-    snapshots: Vec<NodeTelemetrySnapshot>,
-) -> Vec<TelemetryNodeContent> {
+fn telemetry_nodes_from_snapshots(snapshots: Vec<NodeValuesSnapshot>) -> Vec<TelemetryNodeContent> {
     snapshots
         .into_iter()
         .map(|node| TelemetryNodeContent {
             id: node.id,
             name: node.name,
             telemetry: node
-                .telemetry
+                .values
                 .into_iter()
-                .map(TelemetryFieldContent::from)
+                .map(FieldSampleContent::from)
                 .collect(),
         })
         .collect()
+}
+
+/// Sends the latest cached values of all parameters.
+fn send_parameters_message(stream: &mut TcpStream, node_manager: &NodeManager<'_>) -> Result<()> {
+    let nodes = node_manager
+        .parameter_snapshot()
+        .into_iter()
+        .map(|node| ParameterNodeContent {
+            id: node.id,
+            name: node.name,
+            parameters: node
+                .values
+                .into_iter()
+                .map(FieldSampleContent::from)
+                .collect(),
+        })
+        .collect();
+    send_message(
+        stream,
+        "parameters",
+        ParametersContent {
+            timestamp: clock::now().as_millisecond(),
+            nodes,
+        },
+    )
 }
 
 fn send_error_message(stream: &mut TcpStream, message: String) -> Result<()> {
@@ -581,11 +606,25 @@ struct TelemetryDeltaContent {
 struct TelemetryNodeContent {
     id: u8,
     name: String,
-    telemetry: Vec<TelemetryFieldContent>,
+    telemetry: Vec<FieldSampleContent>,
 }
 
 #[derive(Serialize)]
-struct TelemetryFieldContent {
+struct ParametersContent {
+    timestamp: i64,
+    nodes: Vec<ParameterNodeContent>,
+}
+
+#[derive(Serialize)]
+struct ParameterNodeContent {
+    id: u8,
+    name: String,
+    parameters: Vec<FieldSampleContent>,
+}
+
+/// One field value in `telemetry`, `telemetry_delta` and `parameters` messages.
+#[derive(Serialize)]
+struct FieldSampleContent {
     id: u8,
     timestamp: i64,
     name: String,
@@ -597,7 +636,7 @@ struct TelemetryFieldContent {
     logical: serde_json::Value,
 }
 
-impl From<FieldValueSnapshot> for TelemetryFieldContent {
+impl From<FieldValueSnapshot> for FieldSampleContent {
     fn from(value: FieldValueSnapshot) -> Self {
         Self {
             id: value.id,
@@ -862,6 +901,46 @@ mod tests {
         assert_eq!(field["value"], 100.0);
         assert_eq!(field["unit"], "bar");
         assert_eq!(field["logical"], "High");
+    }
+
+    #[test]
+    fn get_parameters_command_sends_parameter_values() {
+        let (mut client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        clock::set_now(Timestamp::from_second(100).unwrap());
+        insert_field_value(&manager, 10, payloads::CanDataValue::Raw(vec![198, 0]));
+        insert_field_value(&manager, 20, payloads::CanDataValue::Raw(vec![100]));
+
+        handle_command(
+            &mut server,
+            &manager,
+            br#"{"type":"get_parameters","content":{}}"#,
+            &mut ConnectionState::new(0),
+        )
+        .expect("get_parameters should succeed");
+
+        let message = read_json_message(&mut client);
+        assert_eq!(message["type"], "parameters");
+        assert_eq!(message["content"]["timestamp"], 100_000);
+        assert_eq!(message["content"]["nodes"][0]["id"], 5);
+        assert_eq!(message["content"]["nodes"][0]["name"], "ECU");
+        let parameters = message["content"]["nodes"][0]["parameters"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            parameters.len(),
+            1,
+            "telemetry must not appear in parameters"
+        );
+        assert_eq!(parameters[0]["id"], 20);
+        assert_eq!(parameters[0]["timestamp"], 100_000);
+        assert_eq!(parameters[0]["name"], "valve_opening");
+        assert_eq!(parameters[0]["raw_name"], "ECU:valve_raw");
+        assert_eq!(parameters[0]["raw"], 100);
+        assert_eq!(parameters[0]["value"], 60.0);
+        assert_eq!(parameters[0]["unit"], "%");
     }
 
     #[test]
@@ -1270,6 +1349,7 @@ mod tests {
             }
 
             let mut buffer = Vec::new();
+            let mut message_types = Vec::new();
             let mut delta = None;
             let start = Instant::now();
             while delta.is_none() && start.elapsed() < Duration::from_secs(2) {
@@ -1280,6 +1360,7 @@ mod tests {
                         )
                         .unwrap();
                         buffer.drain(..LENGTH_PREFIX_LEN + len);
+                        message_types.push(message["type"].as_str().unwrap().to_owned());
                         if message["type"] == "telemetry_delta" {
                             delta = Some(message);
                         }
@@ -1290,6 +1371,11 @@ mod tests {
 
             drop(tx);
             worker.join().unwrap().unwrap();
+            assert_eq!(
+                message_types[..3],
+                ["nodes", "telemetry", "parameters"],
+                "a new connection starts with full snapshots"
+            );
             let delta = delta.expect("a telemetry_delta should arrive");
             let telemetry = delta["content"]["nodes"][0]["telemetry"]
                 .as_array()

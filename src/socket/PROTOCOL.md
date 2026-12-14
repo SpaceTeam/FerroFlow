@@ -74,7 +74,7 @@ Raw value, field selected by mapped name:
 
 ### Telemetry
 
-Sent at connection and on request. Contains the latest cached value of every telemetry field of every node. Parameters are not included.
+Sent at connection and on request. Contains the latest cached value of every telemetry field of every node. Parameter values are sent separately in `parameters`.
 
 ```json
 {
@@ -105,6 +105,40 @@ Sent at connection and on request. Contains the latest cached value of every tel
 ```
 
 If a field has no mapping, `name` equals `raw_name`, `mapped_name` is `null`, `value` equals `raw`, `unit` is empty, and `logical` is `null`.
+
+### Parameters
+
+Sent at connection (after `nodes` and `telemetry`) and on request. Contains the latest cached value of every parameter of every node, in the same format as telemetry values. Parameters FerroFlow hasn't received a value for yet are left out.
+
+FerroFlow requests all parameters of a node as soon as the node finishes registering. Those answers arrive as `field_get_response` messages, and later changes as `parameter_set_confirmation` messages, so a client only needs this message after connecting.
+
+```json
+{
+    "type": "parameters",
+    "content": {
+        "timestamp": 1710000000000,
+        "nodes": [
+            {
+                "id": 5,
+                "name": "ECU",
+                "parameters": [
+                    {
+                        "id": 20,
+                        "timestamp": 1710000000500,
+                        "name": "valve_opening",
+                        "raw_name": "ECU:valve_raw",
+                        "mapped_name": "valve_opening",
+                        "raw": 100,
+                        "value": 60.0,
+                        "unit": "%",
+                        "logical": null
+                    }
+                ]
+            }
+        ]
+    }
+}
+```
 
 ### TelemetryDelta
 
@@ -309,6 +343,17 @@ Requests a full `telemetry` message.
 ```json
 {
     "type": "get_telemetry",
+    "content": {}
+}
+```
+
+### GetParameters
+
+Requests a `parameters` message.
+
+```json
+{
+    "type": "get_parameters",
     "content": {}
 }
 ```

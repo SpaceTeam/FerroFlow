@@ -21,11 +21,12 @@ pub struct FieldSnapshot {
     pub kind: FieldKind,
 }
 
+/// The latest cached values of one node's fields of one kind (telemetry or parameters).
 #[derive(Clone, Debug)]
-pub struct NodeTelemetrySnapshot {
+pub struct NodeValuesSnapshot {
     pub id: u8,
     pub name: String,
-    pub telemetry: Vec<FieldValueSnapshot>,
+    pub values: Vec<FieldValueSnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -101,35 +102,54 @@ impl<'a> NodeManager<'a> {
         nodes
     }
 
-    pub fn telemetry_snapshot(&self) -> Vec<NodeTelemetrySnapshot> {
-        self.can_nodes
+    /// The latest cached values of all telemetry fields, per node.
+    pub fn telemetry_snapshot(&self) -> Vec<NodeValuesSnapshot> {
+        self.values_snapshot(FieldKind::Telemetry)
+    }
+
+    /// The latest cached values of all parameters, per node.
+    pub fn parameter_snapshot(&self) -> Vec<NodeValuesSnapshot> {
+        self.values_snapshot(FieldKind::Parameter)
+    }
+
+    /// The latest cached values of all fields of one kind, per node, ordered by node and field ID.
+    /// Nodes without a cached value of that kind are left out.
+    fn values_snapshot(&self, kind: FieldKind) -> Vec<NodeValuesSnapshot> {
+        let mut nodes: Vec<_> = self
+            .can_nodes
             .iter()
             .filter_map(|node| {
                 let node_id = *node.key();
-                // `values` also caches parameters (from field get responses); only telemetry
-                // fields belong in a telemetry snapshot.
-                let telemetry = node
+                let fields = match kind {
+                    FieldKind::Telemetry => &node.telemetry_fields,
+                    FieldKind::Parameter => &node.parameter_fields,
+                };
+                // `values` caches telemetry and parameter values together.
+                let mut values: Vec<_> = node
                     .values
                     .iter()
-                    .filter(|entry| node.telemetry_fields.contains_key(entry.key()))
+                    .filter(|entry| fields.contains_key(entry.key()))
                     .filter_map(|entry| {
                         let field = self.descriptor_from_node(node_id, &node, *entry.key())?;
                         let (timestamp, raw_value) = entry.value().clone();
                         Some(self.field_value_snapshot(&field, timestamp, &raw_value))
                     })
-                    .collect::<Vec<_>>();
+                    .collect();
 
-                if telemetry.is_empty() {
+                if values.is_empty() {
                     return None;
                 }
+                values.sort_by_key(|value| value.id);
 
-                Some(NodeTelemetrySnapshot {
+                Some(NodeValuesSnapshot {
                     id: node_id,
                     name: node.registration_info.device_name.clone(),
-                    telemetry,
+                    values,
                 })
             })
-            .collect()
+            .collect();
+        nodes.sort_by_key(|node| node.id);
+        nodes
     }
 
     /// Returns a snapshot of a field's latest cached value.

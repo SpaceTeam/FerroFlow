@@ -111,6 +111,10 @@ fn parse_command(line: &str) -> Result<Option<CliCommand>> {
             "type": "get_telemetry",
             "content": {}
         })))),
+        "parameters" | "get-parameters" => Ok(Some(CliCommand::Send(json!({
+            "type": "get_parameters",
+            "content": {}
+        })))),
         "get-mapped" => {
             let name = next_arg(&mut parts, "mapped field name")?;
             Ok(Some(CliCommand::Send(json!({
@@ -315,6 +319,7 @@ fn print_help() {
         r#"commands:
   nodes                         request current nodes
   telemetry                     request full telemetry snapshot
+  parameters                    request all cached parameter values
   get-mapped <name>             request a field value by mapped name
   get-raw <node> <field>        request a field value by device name + raw field name
   set-mapped <name> <value>     set mapped parameter using a numeric mapped value
@@ -401,6 +406,18 @@ mod tests {
     }
 
     // These must match the message shapes in src/socket/PROTOCOL.md.
+    #[test]
+    fn snapshot_commands_use_the_protocol_message_types() {
+        assert_eq!(
+            sent_message("telemetry"),
+            json!({ "type": "get_telemetry", "content": {} })
+        );
+        assert_eq!(
+            sent_message("parameters"),
+            json!({ "type": "get_parameters", "content": {} })
+        );
+    }
+
     #[test]
     fn field_commands_use_the_protocol_field_reference_format() {
         assert_eq!(

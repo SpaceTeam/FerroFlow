@@ -10,7 +10,7 @@ pub use field_value::{
     can_data_value_to_json,
 };
 
-pub use node_manager::{FieldValueSnapshot, NodeManager, NodeSnapshot, NodeTelemetrySnapshot};
+pub use node_manager::{FieldValueSnapshot, NodeManager, NodeSnapshot, NodeValuesSnapshot};
 use std::{
     sync::mpsc::{self, RecvTimeoutError},
     time::{Duration, Instant},

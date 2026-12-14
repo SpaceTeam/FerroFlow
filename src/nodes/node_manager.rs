@@ -3,7 +3,7 @@ mod snapshots;
 
 mod field_resolution;
 
-pub use snapshots::{FieldValueSnapshot, NodeSnapshot, NodeTelemetrySnapshot};
+pub use snapshots::{FieldValueSnapshot, NodeSnapshot, NodeValuesSnapshot};
 
 use std::{
     collections::HashMap,
