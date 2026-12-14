@@ -1,7 +1,11 @@
-use std::{collections::HashMap, sync::RwLock};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, RwLock},
+    time::Instant,
+};
 
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use jiff::Timestamp;
 use liquidcan::payloads::{CanDataType, CanDataValue};
 
 pub struct CanNode {
@@ -9,9 +13,11 @@ pub struct CanNode {
     pub telemetry_fields: HashMap<u8, FieldInfo>,
     pub parameter_fields: HashMap<u8, FieldInfo>,
     pub telemetry_groups: HashMap<u8, TelemetryGroupDefinition>,
-    pub values: DashMap<u8, (DateTime<Utc>, CanDataValue)>,
-    pub latest_heartbeat_sent: RwLock<Option<(DateTime<Utc>, u32)>>,
-    pub latest_heartbeat_received: RwLock<Option<(DateTime<Utc>, u32)>>,
+    pub values: DashMap<u8, (Timestamp, CanDataValue)>,
+    pub latest_heartbeat_sent: RwLock<Option<(Timestamp, u32)>>,
+    pub latest_heartbeat_received: RwLock<Option<(Timestamp, u32)>>,
+    /// When FerroFlow last reported that this node answered a heartbeat request twice.
+    pub last_duplicate_heartbeat_report: Mutex<Option<Instant>>,
 }
 
 impl CanNode {
@@ -24,6 +30,7 @@ impl CanNode {
             values: DashMap::new(),
             latest_heartbeat_sent: RwLock::new(None),
             latest_heartbeat_received: RwLock::new(None),
+            last_duplicate_heartbeat_report: Mutex::new(None),
         }
     }
 

@@ -1,25 +1,46 @@
-pub mod command;
+mod command;
+mod snapshots;
 
-use std::{collections::HashMap, sync::Mutex};
+mod field_resolution;
+
+pub use snapshots::{FieldValueSnapshot, NodeSnapshot, NodeValuesSnapshot};
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use anyhow::anyhow;
-use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use anyhow::{Context, Result, bail, ensure};
+use common::clock;
 use dashmap::DashMap;
+use jiff::Timestamp;
 use liquidcan::{
     CanMessage, CanMessageId,
     payloads::{
-        CanDataType, CanDataValue, FieldGetResPayload, FieldRegistrationPayload, HeartbeatPayload,
-        NodeInfoResPayload, TelemetryGroupDefinitionPayload, TelemetryGroupUpdatePayload,
+        CanDataValue, FieldGetResPayload, FieldRegistrationPayload, FieldStatus,
+        NodeInfoResPayload, ParameterSetConfirmationPayload, ParameterSetStatus,
+        TelemetryGroupDefinitionPayload, TelemetryGroupUpdatePayload,
     },
 };
 
-use crate::nodes::mapping::{
-    self, LogicalValue, MappedValue, Mapping, MappingLookupResult, can_data_value_to_f64,
-};
-use crate::{db::FieldLog, events};
-
 use super::can_node::{CanNode, FieldInfo, RegistrationInfo, TelemetryGroupDefinition};
+use crate::nodes::heartbeat;
+use crate::nodes::mapping::{LogicalValue, MappedValue, Mapping, can_data_value_to_f64};
+use crate::nodes::{FieldKey, FieldSelector, FieldUpdate, FieldUpdateSource};
+use crate::{common, events};
+
+/// How often FerroFlow asks a node it doesn't know to register, at most.
+const REGISTRATION_REQUEST_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Whether `node_id` can belong to a client node; LiquidCAN reserves the others.
+fn is_client_node_id(node_id: u8) -> bool {
+    !matches!(
+        node_id,
+        liquidcan::NODE_ID_INVALID | liquidcan::NODE_ID_SERVER | liquidcan::NODE_ID_BROADCAST
+    )
+}
 
 /// Manages the CAN nodes connected to FerroFlow.
 ///
@@ -32,6 +53,8 @@ pub struct NodeManager<'a> {
 
     // Nodes that did not yet receive all their field registrations.
     registering_nodes: Mutex<HashMap<u8, CanNode>>,
+    /// When FerroFlow last asked a node it didn't know to register, to limit how often it asks.
+    registration_requests: Mutex<HashMap<u8, Instant>>,
     event_dispatcher: &'a events::EventDispatcher,
 }
 
@@ -41,6 +64,7 @@ impl<'a> NodeManager<'a> {
             mapping,
             can_nodes: DashMap::new(),
             registering_nodes: Mutex::new(HashMap::new()),
+            registration_requests: Mutex::new(HashMap::new()),
             event_dispatcher,
         }
     }
@@ -58,6 +82,18 @@ impl<'a> NodeManager<'a> {
         message_id: CanMessageId,
         message: CanMessage,
     ) -> Result<()> {
+        let node_id = message_id.sender_id();
+        if !matches!(message, CanMessage::NodeInfoAnnouncement { .. }) {
+            // A node FerroFlow doesn't know: e.g. one that was removed for missing heartbeats
+            // while it was still running, one whose announcement was missed, or one that was
+            // rejected. It doesn't know it isn't registered, so ask it to register. A rejected
+            // node is then rejected (and reported) again until the conflict is fixed.
+            if is_client_node_id(node_id) && !self.is_registered_or_registering(node_id)? {
+                self.request_registration(node_id, Instant::now())?;
+                return Ok(());
+            }
+        }
+
         match message {
             CanMessage::NodeInfoAnnouncement { payload } => {
                 self.handle_node_info_announcement(message_id, payload)
@@ -75,7 +111,12 @@ impl<'a> NodeManager<'a> {
                 self.handle_telemetry_group_update(message_id, payload)
             }
             CanMessage::FieldGetRes { payload } => self.handle_field_get_res(message_id, payload),
-            CanMessage::HeartbeatRes { payload } => self.handle_heartbeat_res(message_id, payload),
+            CanMessage::ParameterSetConfirmation { payload } => {
+                self.handle_parameter_set_confirmation(message_id, payload)
+            }
+            CanMessage::HeartbeatRes { payload } => {
+                heartbeat::handle_heartbeat_res(self, message_id, payload)
+            }
             _ => bail!(
                 "received unsupported CAN message from node {}: {:?}",
                 message_id.sender_id(),
@@ -90,18 +131,36 @@ impl<'a> NodeManager<'a> {
         node_info_res: NodeInfoResPayload,
     ) -> Result<()> {
         let node_id = can_msg_id.sender_id();
+        let device_name: String = node_info_res.device_name.into();
+
+        if device_name.contains(':') {
+            let message = format!(
+                "rejected node {node_id} named '{device_name}': node names must not contain ':'"
+            );
+            return Err(self.reject_node(node_id, message));
+        }
+
+        // Raw names (`node:field`) are only unique if node names are. A node that reports the same name as another node is rejected.
+        if let Some(other_id) = self.node_id_using_name(&device_name, node_id)? {
+            let message = format!(
+                "rejected node {node_id}: the name '{device_name}' is already used by node \
+                 {other_id}"
+            );
+            return Err(self.reject_node(node_id, message));
+        }
+
         let registration_info = RegistrationInfo {
             telemetry_count: node_info_res.tel_count,
             parameter_count: node_info_res.par_count,
             firmware_hash: node_info_res.firmware_hash,
             protocol_hash: node_info_res.liquid_hash,
-            device_name: node_info_res.device_name.into(),
+            device_name,
         };
 
         let node = CanNode::new(registration_info);
 
         if node.node_registration_complete() {
-            self.can_nodes.insert(node_id, node);
+            self.complete_node_registration(node_id, node);
         } else {
             self.registering_nodes
                 .lock()
@@ -131,6 +190,20 @@ impl<'a> NodeManager<'a> {
 
         if let Some(node) = registering_nodes.get_mut(&node_id) {
             let id = field_registration.field_id;
+            if let Some(problem) =
+                Self::invalid_field_name(node, id, &field_info.name, is_telemetry)
+            {
+                // The field is not added, so the node won't finish registering.
+                return Err(self.report_node_error(
+                    node_id,
+                    Some(id),
+                    format!(
+                        "rejected field {id} of node {}: {problem}; the node will not finish registering",
+                        node.registration_info.device_name
+                    ),
+                ));
+            }
+
             if is_telemetry {
                 node.telemetry_fields.insert(id, field_info);
             } else {
@@ -144,7 +217,7 @@ impl<'a> NodeManager<'a> {
                         node_id
                     )
                 })?;
-                self.can_nodes.insert(node_id, completed_node);
+                self.complete_node_registration(node_id, completed_node);
             }
             Ok(())
         } else {
@@ -182,7 +255,8 @@ impl<'a> NodeManager<'a> {
                         node_id
                     )
                 })?;
-                self.can_nodes.insert(node_id, completed_node);
+
+                self.complete_node_registration(node_id, completed_node);
             }
 
             Ok(())
@@ -199,7 +273,7 @@ impl<'a> NodeManager<'a> {
         can_msg_id: CanMessageId,
         group_update: TelemetryGroupUpdatePayload,
     ) -> Result<()> {
-        let timestamp = Utc::now();
+        let timestamp = clock::now();
 
         let node_id = can_msg_id.sender_id();
 
@@ -240,24 +314,21 @@ impl<'a> NodeManager<'a> {
             .unpack(field_infos.iter().map(|info| info.data_type))
             .collect::<Vec<_>>();
 
-        for ((&id, field_info), value) in field_ids.iter().zip(field_infos).zip(raw_values) {
+        for (&id, value) in field_ids.iter().zip(raw_values) {
             let value = value.with_context(|| {
                 format!(
                     "failed to unpack value for node {} group {} field {}",
                     node_id, group_id, id
                 )
             })?;
-            node.values.insert(id, (timestamp, value.clone()));
-
-            let telemetry_log = FieldLog {
+            self.apply_field_sample(
+                node_id,
+                &node,
+                id,
                 timestamp,
-                node_id: node_id as i16,
-                field_id: id as i16,
-                field_name: field_info.name.clone(),
-                field_value: Self::can_data_value_to_json(value),
-            };
-            self.event_dispatcher
-                .dispatch(events::Event::NodeFieldUpdated(telemetry_log));
+                value,
+                FieldUpdateSource::TelemetryUpdate,
+            )?;
         }
 
         Ok(())
@@ -268,7 +339,7 @@ impl<'a> NodeManager<'a> {
         can_msg_id: CanMessageId,
         res: FieldGetResPayload,
     ) -> Result<()> {
-        let timestamp = Utc::now();
+        let timestamp = clock::now();
 
         let node_id = can_msg_id.sender_id();
 
@@ -280,145 +351,354 @@ impl<'a> NodeManager<'a> {
         })?;
 
         let field_id = res.field_id;
-        let field_info = node
-            .telemetry_fields
-            .get(&field_id)
-            .or_else(|| node.parameter_fields.get(&field_id))
-            .with_context(|| {
+        if res.field_status != FieldStatus::Ok {
+            return Err(self.report_node_error(
+                node_id,
+                Some(field_id),
                 format!(
-                    "received field get response for node {} field {} but no field definition exists",
-                    node_id, field_id
-                )
-            })?;
+                    "node could not return field {}: {:?}",
+                    Self::describe_field(&node, field_id),
+                    res.field_status
+                ),
+            ));
+        }
 
-        let field_type = field_info.data_type;
-
-        let value = res.value.convert_from_raw(field_type).with_context(|| {
-            format!(
-                "failed to convert field get response value for node {} field {} from {:?}",
-                node_id, field_id, res.value
-            )
-        })?;
-
-        node.values.insert(field_id, (timestamp, value.clone()));
-
-        let telemetry_log = FieldLog {
+        self.apply_field_sample(
+            node_id,
+            &node,
+            field_id,
             timestamp,
-            node_id: node_id as i16,
-            field_id: field_id as i16,
-            field_name: field_info.name.clone(),
-            field_value: Self::can_data_value_to_json(value),
-        };
-
-        self.event_dispatcher
-            .dispatch(events::Event::NodeFieldUpdated(telemetry_log));
-
-        Ok(())
+            res.value,
+            FieldUpdateSource::FieldGetRes,
+        )
     }
 
-    pub fn handle_heartbeat_res(
+    /// Handles a node's answer to a `ParameterSetReq`.
+    ///
+    /// On success, the confirmed value becomes the parameter's cached value. A rejected write does
+    /// not touch the cache and is reported as a failure.
+    pub fn handle_parameter_set_confirmation(
         &self,
         can_msg_id: CanMessageId,
-        payload: HeartbeatPayload,
+        confirmation: ParameterSetConfirmationPayload,
     ) -> Result<()> {
-        let timestamp = Utc::now();
+        let timestamp = clock::now();
+
         let node_id = can_msg_id.sender_id();
 
         let node = self.can_nodes.get(&node_id).with_context(|| {
             format!(
-                "received heartbeat response for node {} but it is not registered",
+                "received parameter set confirmation for node {} but it is not registered",
                 node_id
             )
         })?;
 
-        let mut latest_heartbeat = node
-            .latest_heartbeat_received
-            .write()
-            .map_err(|error| anyhow!("RwLock was poisoned: {}", error))?;
-
-        *latest_heartbeat = Some((timestamp, payload.counter));
-
-        Ok(())
-    }
-
-    pub fn dispatch_heartbeat_requests(&self) -> Result<()> {
-        for node_entry in self.can_nodes.iter() {
-            let node_id = *node_entry.key();
-            let mut latest_heartbeat_sent = node_entry
-                .latest_heartbeat_sent
-                .write()
-                .map_err(|error| anyhow!("RwLock was poisoned: {}", error))?;
-
-            let next_heartbeat = latest_heartbeat_sent
-                .map(|(_, counter)| counter + 1)
-                .unwrap_or(0);
-
-            *latest_heartbeat_sent = Some((Utc::now(), next_heartbeat));
-
-            self.event_dispatcher
-                .dispatch(events::Event::SendCanMessage {
-                    receiver_node_id: node_id,
-                    message: CanMessage::HeartbeatReq {
-                        payload: HeartbeatPayload {
-                            counter: next_heartbeat,
-                        },
-                    },
-                });
+        let parameter_id = confirmation.parameter_id;
+        match confirmation.status {
+            // With NodeToNodeModification, another node changed the parameter; the value is
+            // still the parameter's current value.
+            ParameterSetStatus::Success | ParameterSetStatus::NodeToNodeModification => {}
+            ParameterSetStatus::InvalidParameterID | ParameterSetStatus::ParameterLocked => {
+                return Err(self.report_node_error(
+                    node_id,
+                    Some(parameter_id),
+                    format!(
+                        "node rejected setting parameter {}: {:?}",
+                        Self::describe_field(&node, parameter_id),
+                        confirmation.status
+                    ),
+                ));
+            }
         }
 
+        ensure!(
+            node.parameter_fields.contains_key(&parameter_id),
+            "received parameter set confirmation for node {} parameter {} but no parameter definition exists",
+            node_id,
+            parameter_id
+        );
+
+        self.apply_field_sample(
+            node_id,
+            &node,
+            parameter_id,
+            timestamp,
+            confirmation.value,
+            FieldUpdateSource::ParameterSetConfirmation,
+        )
+    }
+
+    /// Stores a new value of a registered field in the cache and emits a `FieldUpdated` event.
+    ///
+    /// This is the only place where field values enter the cache. `value` may still be undecoded
+    /// bytes (as in field get responses and parameter confirmations); it is then decoded with the
+    /// field's registered data type, so the cache never holds `CanDataValue::Raw`.
+    fn apply_field_sample(
+        &self,
+        node_id: u8,
+        node: &CanNode,
+        field_id: u8,
+        timestamp: Timestamp,
+        value: CanDataValue,
+        source: FieldUpdateSource,
+    ) -> Result<()> {
+        let field = self
+            .descriptor_from_node(node_id, node, field_id)
+            .with_context(|| {
+                format!(
+                    "received a value for node {node_id} field {field_id} but no field definition exists"
+                )
+            })?;
+
+        let value = if matches!(value, CanDataValue::Raw(_)) {
+            value.convert_from_raw(field.data_type).with_context(|| {
+                format!(
+                    "failed to decode value for {} from {:?}",
+                    field.qualified_raw_name(),
+                    value
+                )
+            })?
+        } else {
+            value
+        };
+
+        node.values.insert(field_id, (timestamp, value.clone()));
+        self.event_dispatcher
+            .dispatch(events::Event::FieldUpdated(Arc::new(FieldUpdate {
+                field,
+                timestamp,
+                value,
+                source,
+            })));
+
         Ok(())
     }
+
+    /// Checks a field name before registering it. Raw names have the form `node:field`, so field
+    /// names must not contain `:` and must be unique within the node, across telemetry and
+    /// parameters. Registering the same field again (same ID and kind) is allowed.
+    fn invalid_field_name(
+        node: &CanNode,
+        field_id: u8,
+        name: &str,
+        is_telemetry: bool,
+    ) -> Option<String> {
+        if name.contains(':') {
+            return Some(format!("field name '{name}' contains ':'"));
+        }
+
+        let same_kind_fields = if is_telemetry {
+            &node.telemetry_fields
+        } else {
+            &node.parameter_fields
+        };
+        let other_kind_fields = if is_telemetry {
+            &node.parameter_fields
+        } else {
+            &node.telemetry_fields
+        };
+        let duplicate = same_kind_fields
+            .iter()
+            .find(|&(&id, field)| id != field_id && field.name == name)
+            .or_else(|| {
+                other_kind_fields
+                    .iter()
+                    .find(|(_, field)| field.name == name)
+            });
+
+        duplicate.map(|(&other_id, _)| {
+            format!("field name '{name}' is already used by field {other_id}")
+        })
+    }
+
+    /// Reports a problem with a node to the webserver and returns it as an error, so the CAN
+    /// message handler also logs it to the console.
+    pub(super) fn report_node_error(
+        &self,
+        node_id: u8,
+        field_id: Option<u8>,
+        message: String,
+    ) -> anyhow::Error {
+        self.event_dispatcher.dispatch(events::Event::NodeError {
+            node_id,
+            field_id,
+            message: message.clone(),
+        });
+        anyhow!(message)
+    }
+
+    /// Describes a field for error messages: `node:field` if the field is registered, otherwise
+    /// the node name and the field ID.
+    fn describe_field(node: &CanNode, field_id: u8) -> String {
+        let node_name = &node.registration_info.device_name;
+        match node
+            .telemetry_fields
+            .get(&field_id)
+            .or_else(|| node.parameter_fields.get(&field_id))
+        {
+            Some(field) => Self::raw_field_name_mapper(node_name, &field.name),
+            None => format!("{node_name} field {field_id}"),
+        }
+    }
+
+    /// Removes a node with at least `max_unanswered` unanswered heartbeat requests and tells the
+    /// webserver.
+    ///
+    /// Returns whether the node was removed.
+    pub(super) fn remove_unresponsive_node(&self, node_id: u8, max_unanswered: u32) -> bool {
+        let mut unanswered = 0;
+
+        // Check the number of unanswered heartbeats in DashMap::remove_if,
+        // so we avoid a race where e.g. the node answered a heartbeat in the meantime.
+        let Some((_, node)) = self.can_nodes.remove_if(&node_id, |_, node| {
+            unanswered = node.unanswered_heartbeats();
+            unanswered >= max_unanswered
+        }) else {
+            return false;
+        };
+
+        let message = format!(
+            "removed node {node_id} ({}): {unanswered} heartbeat requests went unanswered",
+            node.registration_info.device_name
+        );
+        eprintln!("{message}");
+        self.event_dispatcher
+            .dispatch(events::Event::NodeListUpdated);
+        self.event_dispatcher.dispatch(events::Event::NodeError {
+            node_id,
+            field_id: None,
+            message,
+        });
+        true
+    }
+
+    /// Rejects a node's registration: forgets any (partial) registration of it and reports
+    /// `message`.
+    fn reject_node(&self, node_id: u8, message: String) -> anyhow::Error {
+        if let Ok(mut registering_nodes) = self.registering_nodes.lock() {
+            registering_nodes.remove(&node_id);
+        }
+        // The node announced a new identity, so an older registration of it is gone. Keeping it
+        // would decode the node's new messages with its old field definitions.
+        if self.can_nodes.remove(&node_id).is_some() {
+            self.event_dispatcher
+                .dispatch(events::Event::NodeListUpdated);
+        }
+        self.report_node_error(node_id, None, message)
+    }
+
+    fn is_registered_or_registering(&self, node_id: u8) -> Result<bool> {
+        Ok(self.can_nodes.contains_key(&node_id)
+            || self
+                .registering_nodes
+                .lock()
+                .map_err(|e| anyhow!("Mutex was poisoned: {}", e))?
+                .contains_key(&node_id))
+    }
+
+    /// Asks a node to announce itself, at most once per `REGISTRATION_REQUEST_INTERVAL`, since an
+    /// unregistered node keeps sending (e.g. telemetry) until it does.
+    fn request_registration(&self, node_id: u8, now: Instant) -> Result<()> {
+        let mut last_requests = self
+            .registration_requests
+            .lock()
+            .map_err(|e| anyhow!("Mutex was poisoned: {}", e))?;
+        if let Some(last_request) = last_requests.get(&node_id)
+            && now.duration_since(*last_request) < REGISTRATION_REQUEST_INTERVAL
+        {
+            return Ok(());
+        }
+        last_requests.insert(node_id, now);
+        drop(last_requests);
+
+        eprintln!(
+            "received a message from node {node_id}, which is not registered; asking it to register"
+        );
+        self.event_dispatcher
+            .dispatch(events::Event::SendCanMessage {
+                receiver_node_id: node_id,
+                message: CanMessage::NodeInfoReq,
+            });
+        Ok(())
+    }
+
+    /// Returns the ID of another node, registered or still registering, that uses `name`.
+    fn node_id_using_name(&self, name: &str, except_node_id: u8) -> Result<Option<u8>> {
+        let registered = self
+            .can_nodes
+            .iter()
+            .find(|node| {
+                *node.key() != except_node_id && node.registration_info.device_name == name
+            })
+            .map(|node| *node.key());
+        if registered.is_some() {
+            return Ok(registered);
+        }
+
+        let registering_nodes = self
+            .registering_nodes
+            .lock()
+            .map_err(|e| anyhow!("Mutex was poisoned: {}", e))?;
+        Ok(registering_nodes
+            .iter()
+            .find(|&(&id, node)| id != except_node_id && node.registration_info.device_name == name)
+            .map(|(&id, _)| id))
+    }
+
     pub fn get_nodes(&self) -> &DashMap<u8, CanNode> {
         &self.can_nodes
     }
 
-    fn can_data_value_to_json(value: CanDataValue) -> serde_json::Value {
-        match value {
-            CanDataValue::Float32(v) => serde_json::json!(v),
-            CanDataValue::Int32(v) => serde_json::json!(v),
-            CanDataValue::Int16(v) => serde_json::json!(v),
-            CanDataValue::Int8(v) => serde_json::json!(v),
-            CanDataValue::UInt32(v) => serde_json::json!(v),
-            CanDataValue::UInt16(v) => serde_json::json!(v),
-            CanDataValue::UInt8(v) => serde_json::json!(v),
-            CanDataValue::Boolean(v) => serde_json::json!(v),
-            CanDataValue::Raw(items) => serde_json::json!(items),
+    /// Makes a fully registered node available and asks it for the values of all its parameters.
+    ///
+    /// Nodes only send telemetry on their own, so without this FerroFlow wouldn't know a parameter's
+    /// value until someone requested or changed it.
+    fn complete_node_registration(&self, node_id: u8, node: CanNode) {
+        let mut parameter_ids: Vec<u8> = node.parameter_fields.keys().copied().collect();
+        parameter_ids.sort_unstable();
+
+        self.can_nodes.insert(node_id, node);
+        self.event_dispatcher
+            .dispatch(events::Event::NodeListUpdated);
+
+        for field_id in parameter_ids {
+            self.request_field_value(FieldKey { node_id, field_id });
         }
     }
 
-    fn is_mapped_name(field_name: &str) -> bool {
-        !field_name.contains(':')
-    }
-
-    /// Takes a raw or mapped field name, and returns the raw or mapped value, respectively.
+    /// Takes a raw or mapped field name and returns its numeric value.
     ///
-    /// That is, for raw field names, this returns the latest cached raw CAN value.
-    /// For mapped field names, this returns the latest cached value after applying the mapping's slope/offset conversion.
-    ///
-    /// Returns Err if the field name is invalid or applying the mapping failed.
-    /// Returns Ok(None) if the field name is valid but no value has been received yet.
+    /// Qualified raw names return the raw numeric value. Mapped names return the
+    /// value after applying the configured mapping.
     pub fn try_get_value(&self, field_name: &str) -> Result<Option<MappedValue>> {
-        if Self::is_mapped_name(field_name) {
-            self.try_get_mapped_value(field_name).with_context(|| {
-                format!("failed to get mapped value for field name '{field_name}'")
-            })
-        } else {
-            let Some(raw_value) = self.try_get_raw_value(field_name).with_context(|| {
-                format!("failed to get raw value for field name '{field_name}'")
-            })?
-            else {
-                return Ok(None);
-            };
+        let selector = FieldSelector::from_name(field_name)?;
+        match selector {
+            FieldSelector::MappedName { .. } => {
+                self.try_get_mapped_value_for(&selector).with_context(|| {
+                    format!("failed to get mapped value for field name '{field_name}'")
+                })
+            }
+            FieldSelector::RawName { .. } => {
+                let Some(raw_value) = self.try_get_raw_value_for(&selector).with_context(|| {
+                    format!("failed to get raw value for field name '{field_name}'")
+                })?
+                else {
+                    return Ok(None);
+                };
 
-            let numerical_representation =
-                can_data_value_to_f64(&raw_value).with_context(|| {
-                    format!("failed to convert raw value for field name '{field_name}' to f64")
-                })?;
+                let numerical_representation =
+                    can_data_value_to_f64(&raw_value).with_context(|| {
+                        format!("failed to convert raw value for field name '{field_name}' to f64")
+                    })?;
 
-            Ok(Some(MappedValue {
-                value: numerical_representation,
-                unit: String::new(), // this is a converted raw value which has no unit
-            }))
+                Ok(Some(MappedValue {
+                    value: numerical_representation,
+                    unit: String::new(),
+                }))
+            }
+            FieldSelector::Key { .. } => {
+                unreachable!("a parsed name cannot produce a key selector")
+            }
         }
     }
 
@@ -427,16 +707,21 @@ impl<'a> NodeManager<'a> {
         self.try_get_value(field_name).ok().flatten()
     }
 
-    /// Returns the latest cached raw CAN value.
+    /// Returns the latest cached raw CAN value selected by a legacy field name.
     ///
     /// This does not send a CAN request. Call `request_value` first if a fresh value is needed.
     ///
     /// Use this `try_` variant to distinguish missing values from invalid mappings or fields
     /// that have not registered yet.
     pub fn try_get_raw_value(&self, field_name: &str) -> Result<Option<CanDataValue>> {
-        let (_, target) = self.resolve_mapping_by_name(field_name)?;
+        let selector = FieldSelector::from_name(field_name)?;
+        self.try_get_raw_value_for(&selector)
+    }
 
-        Ok(self.latest_raw_value(&target))
+    /// Returns the latest cached raw CAN value without requiring a mapping.
+    pub fn try_get_raw_value_for(&self, selector: &FieldSelector) -> Result<Option<CanDataValue>> {
+        let key = self.resolve_field_key(selector)?;
+        Ok(self.latest_raw_value(key))
     }
 
     /// Convenience wrapper around `try_get_raw_value` that treats errors as missing values.
@@ -444,12 +729,24 @@ impl<'a> NodeManager<'a> {
         self.try_get_raw_value(field_name).ok().flatten()
     }
 
-    /// Returns the latest cached value after applying the mapping's slope/offset conversion.
+    /// Returns the latest cached mapped value selected by a legacy field name.
     ///
     /// `Ok(None)` means the mapping and raw field exist, but no value has been received yet.
     pub fn try_get_mapped_value(&self, field_name: &str) -> Result<Option<MappedValue>> {
-        let (mapping, target) = self.resolve_mapping_by_name(field_name)?;
-        let Some(raw_value) = self.latest_raw_value(&target) else {
+        let selector = FieldSelector::from_name(field_name)?;
+        self.try_get_mapped_value_for(&selector)
+    }
+
+    /// Returns the latest mapped value for a field selector.
+    pub fn try_get_mapped_value_for(
+        &self,
+        selector: &FieldSelector,
+    ) -> Result<Option<MappedValue>> {
+        let key = self.resolve_field_key(selector)?;
+        let mapping = self
+            .get_mapping_for_key(key)?
+            .with_context(|| format!("field {:?} has no mapping", key))?;
+        let Some(raw_value) = self.latest_raw_value(key) else {
             return Ok(None);
         };
 
@@ -466,15 +763,27 @@ impl<'a> NodeManager<'a> {
     /// Logical values are derived from the configured range table. If the mapping has no logical
     /// rules, this returns `Ok(None)` even when a mapped numeric value is available.
     pub fn try_get_logical_value(&self, field_name: &str) -> Result<Option<LogicalValue>> {
-        let Some(mapped_value) = self.try_get_mapped_value(field_name)? else {
+        let selector = FieldSelector::from_name(field_name)?;
+        self.try_get_logical_value_for(&selector)
+    }
+
+    /// Returns the logical value associated with a field's current mapped value.
+    /// Logical values are derived from the configured range table. If the mapping has no logical
+    /// rules, this returns `Ok(None)` even when a mapped numeric value is available.
+    pub fn try_get_logical_value_for(
+        &self,
+        selector: &FieldSelector,
+    ) -> Result<Option<LogicalValue>> {
+        let key = self.resolve_field_key(selector)?;
+        let mapping = self
+            .get_mapping_for_key(key)?
+            .with_context(|| format!("field {:?} has no mapping", key))?;
+        let Some(raw_value) = self.latest_raw_value(key) else {
             return Ok(None);
         };
+        let mapped_value = mapping.mapping_entry.mapped_value(&raw_value)?;
 
-        let mapping_lookup = self.lookup_mapping(field_name)?;
-
-        Ok(mapping_lookup
-            .mapping_entry
-            .logical_value(mapped_value.value))
+        Ok(mapping.mapping_entry.logical_value(mapped_value.value))
     }
 
     /// Convenience wrapper around `try_get_logical_value` that treats errors as missing values.
@@ -482,80 +791,18 @@ impl<'a> NodeManager<'a> {
         self.try_get_logical_value(field_name).ok().flatten()
     }
 
-    fn lookup_mapping(&self, field_name: &str) -> Result<MappingLookupResult<'_>> {
-        if Self::is_mapped_name(field_name) {
-            self.mapping
-                .get_mapping_for_name(field_name)
-                .with_context(|| format!("no mapping exists for {field_name}"))
-        } else {
-            let (node_name, raw_field_name) = field_name.split_once(':').unwrap();
-            self.mapping
-                .get_mapping_for_raw(node_name, raw_field_name)
-                .with_context(|| format!("no mapping exists for {field_name}"))
-        }
+    fn latest_raw_value(&self, key: FieldKey) -> Option<CanDataValue> {
+        self.can_nodes
+            .get(&key.node_id)
+            .and_then(|node| node.values.get(&key.field_id).map(|value| value.1.clone()))
     }
-
-    fn resolve_mapping_by_name(
-        &self,
-        field_name: &str,
-    ) -> Result<(MappingLookupResult<'_>, ResolvedMappingTarget)> {
-        let mapping_lookup = self.lookup_mapping(field_name)?;
-        let target = self
-            .resolve_mapping_target(&mapping_lookup)
-            .with_context(|| format!("mapped field {field_name} is not registered"))?;
-
-        Ok((mapping_lookup, target))
-    }
-
-    fn latest_raw_value(&self, target: &ResolvedMappingTarget) -> Option<CanDataValue> {
-        self.can_nodes.get(&target.node_id).and_then(|node| {
-            node.values
-                .get(&target.field_id)
-                .map(|value| value.1.clone())
-        })
-    }
-
-    /// Resolves a mapping entry to the currently registered node id, field id, and field type.
-    ///
-    /// Mappings are written against stable device/field names, but LiquidCAN requests need numeric
-    /// ids learned during node registration.
-    fn resolve_mapping_target(
-        &self,
-        mapping_lookup_result: &MappingLookupResult,
-    ) -> Option<ResolvedMappingTarget> {
-        self.can_nodes.iter().find_map(|node| {
-            if node.registration_info.device_name != mapping_lookup_result.node_name {
-                return None;
-            }
-
-            let fields = match mapping_lookup_result.mapping_entry.field_type {
-                mapping::FieldType::Telemetry => &node.telemetry_fields,
-                mapping::FieldType::Parameter => &node.parameter_fields,
-            };
-
-            fields
-                .iter()
-                .find(|(_, field)| field.name == mapping_lookup_result.mapping_entry.raw_field)
-                .map(|(field_id, field)| ResolvedMappingTarget {
-                    node_id: *node.key(),
-                    field_id: *field_id,
-                    data_type: field.data_type,
-                })
-        })
-    }
-}
-
-struct ResolvedMappingTarget {
-    node_id: u8,
-    field_id: u8,
-    data_type: CanDataType,
 }
 
 #[cfg(test)]
 mod tests {
     use std::{sync::mpsc, time::Duration};
 
-    use chrono::Utc;
+    use crate::common::clock;
     use liquidcan::payloads::{CanDataType, CanDataValue, ParameterSetReqPayload};
     use serde_json::json;
     use toml::Value;
@@ -661,7 +908,7 @@ mod tests {
             .get(&5)
             .expect("node should exist")
             .values
-            .insert(10, (Utc::now(), CanDataValue::Raw(vec![1, 2, 3])));
+            .insert(10, (clock::now(), CanDataValue::Raw(vec![1, 2, 3])));
 
         let err = manager
             .try_get_value("ECU:pressure_adc")
@@ -687,6 +934,597 @@ mod tests {
     }
 
     #[test]
+    fn resolves_registered_fields_by_key_raw_name_and_mapped_name() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        insert_test_node(&manager);
+
+        let expected = FieldKey {
+            node_id: 5,
+            field_id: 10,
+        };
+        assert_eq!(
+            manager
+                .resolve_field_key(&FieldSelector::from(expected))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            manager
+                .resolve_field_key(&field_selector("ECU:pressure_adc"))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            manager
+                .resolve_field_key(&field_selector("tank_pressure"))
+                .unwrap(),
+            expected
+        );
+
+        assert!(
+            manager
+                .resolve_field_key(&FieldSelector::from(FieldKey {
+                    node_id: 5,
+                    field_id: 99,
+                }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn reads_and_requests_unmapped_fields_by_raw_name() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-send-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        insert_test_node(&manager);
+        let selector = field_selector("ECU:pressure_adc");
+
+        assert_eq!(
+            manager.try_get_raw_value_for(&selector).unwrap(),
+            Some(CanDataValue::UInt16(198))
+        );
+        assert!(manager.try_get_mapped_value_for(&selector).is_err());
+
+        manager
+            .request_value(&selector)
+            .expect("unmapped raw field should be requestable");
+        match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+            Event::SendCanMessage {
+                receiver_node_id,
+                message: CanMessage::FieldGetReq { payload },
+            } => {
+                assert_eq!(receiver_node_id, 5);
+                assert_eq!(payload.field_id, 10);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn writes_unmapped_parameters_by_raw_name() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-send-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        insert_test_node(&manager);
+
+        manager
+            .set_raw_value(&field_selector("ECU:valve_raw"), json!(42))
+            .expect("unmapped raw parameter should be writable");
+
+        assert_eq!(receive_parameter_set(&rx), (5, 20, CanDataValue::UInt8(42)));
+    }
+
+    #[test]
+    fn mapped_name_with_wrong_type_is_rejected() {
+        let dispatcher = EventDispatcher::new();
+        let mapping = Mapping::parse_mapping(
+            r##"
+[[mapping.ECU]]
+name = "valve_opening"
+type = "telemetry"
+raw_field = "valve_raw"
+"##,
+        )
+        .expect("mapping should parse");
+        let manager = NodeManager::new(&dispatcher, mapping);
+        // Registers valve_raw as a parameter.
+        insert_test_node(&manager);
+
+        let error = manager
+            .resolve_field_key(&field_selector("valve_opening"))
+            .expect_err("a mapping with the wrong type should not resolve");
+        assert!(
+            format!("{error:#}")
+                .contains("declared as telemetry but ECU:valve_raw is registered as parameter"),
+            "{error:#}"
+        );
+
+        // The mismatched mapping doesn't apply to the field anywhere else either.
+        let fields = &manager.nodes_snapshot()[0].fields;
+        let valve = fields.iter().find(|field| field.id == 20).unwrap();
+        assert_eq!(valve.mapped_name, None);
+    }
+
+    #[test]
+    fn registration_rejects_node_names_with_colons() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::NodeError], "test-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+
+        let error = announce_node(&manager, 5, "EC:U", 1, 0)
+            .expect_err("node names with ':' should be rejected");
+        assert!(format!("{error:#}").contains("must not contain ':'"));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(200)).unwrap(),
+            Event::NodeError {
+                node_id: 5,
+                field_id: None,
+                ..
+            }
+        ));
+
+        assert!(
+            register_field(&manager, 5, 10, "pressure", true).is_err(),
+            "the rejected node must not be registering"
+        );
+        assert!(manager.get_nodes().is_empty());
+    }
+
+    #[test]
+    fn registration_rejects_a_name_used_by_another_node() {
+        for holder_is_registered in [true, false] {
+            let dispatcher = EventDispatcher::new();
+            let (tx, rx) = mpsc::channel();
+            dispatcher.subscribe(tx, vec![EventKind::NodeError], "test-listener");
+            let manager = NodeManager::new(&dispatcher, Mapping::default());
+            // Without fields, node 5 finishes registering right away; with one, it is still
+            // registering.
+            let telemetry_count = if holder_is_registered { 0 } else { 1 };
+            announce_node(&manager, 5, "ECU", telemetry_count, 0).unwrap();
+
+            let error = announce_node(&manager, 6, "ECU", 0, 0)
+                .expect_err("a name used by another node should be rejected");
+            assert!(
+                format!("{error:#}").contains("already used by node 5"),
+                "{error:#}"
+            );
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(200)).unwrap(),
+                Event::NodeError {
+                    node_id: 6,
+                    field_id: None,
+                    ..
+                }
+            ));
+            assert!(manager.get_nodes().get(&6).is_none());
+        }
+    }
+
+    #[test]
+    fn same_node_announcing_its_name_again_is_not_a_duplicate() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        announce_node(&manager, 5, "ECU", 0, 0).expect("a node may register again");
+        assert_eq!(manager.get_nodes().len(), 1);
+    }
+
+    #[test]
+    fn rejected_node_can_register_once_the_name_is_free() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        announce_node(&manager, 6, "ECU", 0, 0).unwrap_err();
+
+        // With a threshold of 0, any node counts as unresponsive.
+        assert!(manager.remove_unresponsive_node(5, 0));
+
+        announce_node(&manager, 6, "ECU", 0, 0).expect("the name is free now");
+        assert!(manager.get_nodes().get(&6).is_some());
+    }
+
+    fn field_get_response() -> CanMessage {
+        CanMessage::FieldGetRes {
+            payload: FieldGetResPayload {
+                field_id: 1,
+                field_status: FieldStatus::Ok,
+                value: CanDataValue::Raw(vec![1]),
+            },
+        }
+    }
+
+    fn received_registration_requests(rx: &mpsc::Receiver<Event>) -> Vec<u8> {
+        let mut node_ids = Vec::new();
+        while let Ok(event) = rx.recv_timeout(Duration::from_millis(50)) {
+            if let Event::SendCanMessage {
+                receiver_node_id,
+                message: CanMessage::NodeInfoReq,
+            } = event
+            {
+                node_ids.push(receiver_node_id);
+            }
+        }
+        node_ids
+    }
+
+    #[test]
+    fn unknown_node_is_asked_to_register() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+
+        for _ in 0..3 {
+            manager
+                .handle_can_message_from_node(message_from_node(7), field_get_response())
+                .expect("messages from unknown nodes are not errors");
+        }
+
+        assert_eq!(
+            received_registration_requests(&rx),
+            vec![7],
+            "a burst of messages leads to a single request"
+        );
+    }
+
+    #[test]
+    fn registration_requests_are_rate_limited_per_node() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        let start = Instant::now();
+
+        manager.request_registration(7, start).unwrap();
+        manager
+            .request_registration(7, start + Duration::from_secs(1))
+            .unwrap();
+        manager
+            .request_registration(8, start + Duration::from_secs(1))
+            .unwrap();
+        manager
+            .request_registration(7, start + REGISTRATION_REQUEST_INTERVAL)
+            .unwrap();
+
+        assert_eq!(received_registration_requests(&rx), vec![7, 8, 7]);
+    }
+
+    #[test]
+    fn removed_node_that_is_still_running_registers_again() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        // With a threshold of 0, any node counts as unresponsive.
+        assert!(manager.remove_unresponsive_node(5, 0));
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-listener");
+
+        // The node keeps sending, not knowing it was removed.
+        manager
+            .handle_can_message_from_node(message_from_node(5), field_get_response())
+            .unwrap();
+        assert_eq!(received_registration_requests(&rx), vec![5]);
+
+        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        assert!(manager.get_nodes().get(&5).is_some());
+    }
+
+    #[test]
+    fn registering_and_reserved_senders_are_not_asked_to_register() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+
+        // A node in the middle of registering is not unknown.
+        announce_node(&manager, 5, "ECU", 1, 0).unwrap();
+        manager
+            .handle_can_message_from_node(
+                message_from_node(5),
+                CanMessage::TelemetryValueRegistration {
+                    payload: FieldRegistrationPayload {
+                        field_id: 1,
+                        field_type: CanDataType::UInt8,
+                        field_name: liquidcan::payloads::CanString::<61>::try_from("x").unwrap(),
+                    },
+                },
+            )
+            .expect("field registration should be handled");
+
+        // IDs reserved by LiquidCAN never belong to client nodes.
+        manager
+            .handle_can_message_from_node(
+                message_from_node(liquidcan::NODE_ID_SERVER),
+                field_get_response(),
+            )
+            .expect_err("a message from the server ID is handled as before");
+
+        assert_eq!(received_registration_requests(&rx), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn rejected_node_is_asked_to_register_again() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        announce_node(&manager, 6, "ECU", 0, 0).unwrap_err();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-listener");
+
+        // The rejected node keeps sending, so it is treated like any node FerroFlow doesn't know.
+        manager
+            .handle_can_message_from_node(message_from_node(6), field_get_response())
+            .unwrap();
+        assert_eq!(received_registration_requests(&rx), vec![6]);
+    }
+
+    #[test]
+    fn registered_node_announcing_a_taken_name_is_removed() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "A", 0, 0).unwrap();
+        announce_node(&manager, 6, "B", 0, 0).unwrap();
+
+        announce_node(&manager, 5, "B", 0, 0).expect_err("'B' is taken by node 6");
+
+        // Node 5 gave up its old identity, so it must not stay registered as "A".
+        assert!(manager.get_nodes().get(&5).is_none());
+        assert!(manager.get_nodes().get(&6).is_some());
+    }
+
+    #[test]
+    fn registration_rejects_field_names_with_colons_or_duplicates() {
+        for (name, is_telemetry, expected) in [
+            ("a:b", false, "contains ':'"),
+            // A parameter with the same name as a telemetry field.
+            ("valve", false, "already used by field 10"),
+            // Two telemetry fields with the same name.
+            ("valve", true, "already used by field 10"),
+        ] {
+            let dispatcher = EventDispatcher::new();
+            let (tx, rx) = mpsc::channel();
+            dispatcher.subscribe(tx, vec![EventKind::NodeError], "test-listener");
+            let manager = NodeManager::new(&dispatcher, Mapping::default());
+            announce_node(&manager, 5, "ECU", 2, 1).unwrap();
+            register_field(&manager, 5, 10, "valve", true).unwrap();
+
+            let error = register_field(&manager, 5, 11, name, is_telemetry)
+                .expect_err("the field should be rejected");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(200)).unwrap(),
+                Event::NodeError {
+                    node_id: 5,
+                    field_id: Some(11),
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn completed_registration_requests_all_parameter_values() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(
+            tx,
+            vec![EventKind::SendCanMessage, EventKind::NodeListUpdated],
+            "test-listener",
+        );
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+
+        announce_node(&manager, 5, "ECU", 1, 2).unwrap();
+        register_field(&manager, 5, 21, "valve_b", false).unwrap();
+        register_field(&manager, 5, 20, "valve_a", false).unwrap();
+        register_field(&manager, 5, 10, "pressure", true).unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing should be requested before registration completes"
+        );
+
+        let field_ids: &[u8] = &[10];
+        manager
+            .handle_telemetry_group_definition(
+                message_from_node(5),
+                TelemetryGroupDefinitionPayload {
+                    group_id: 1,
+                    field_ids: field_ids.try_into().unwrap(),
+                },
+            )
+            .unwrap();
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) {
+            events.push(event);
+        }
+        assert!(matches!(events[0], Event::NodeListUpdated));
+        let requested: Vec<(u8, u8)> = events[1..]
+            .iter()
+            .map(|event| match event {
+                Event::SendCanMessage {
+                    receiver_node_id,
+                    message: CanMessage::FieldGetReq { payload },
+                } => (*receiver_node_id, payload.field_id),
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            requested,
+            vec![(5, 20), (5, 21)],
+            "only parameters are requested"
+        );
+    }
+
+    #[test]
+    fn registering_the_same_field_again_is_allowed() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "ECU", 1, 0).unwrap();
+
+        register_field(&manager, 5, 10, "valve", true).unwrap();
+        register_field(&manager, 5, 10, "valve", true)
+            .expect("registering the same field again is not a duplicate");
+
+        let field_ids: &[u8] = &[10];
+        manager
+            .handle_telemetry_group_definition(
+                message_from_node(5),
+                TelemetryGroupDefinitionPayload {
+                    group_id: 1,
+                    field_ids: field_ids.try_into().unwrap(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            manager.get_nodes().len(),
+            1,
+            "the node should be registered"
+        );
+    }
+
+    #[test]
+    fn failed_field_get_response_reports_error_and_keeps_cached_value() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(
+            tx,
+            vec![EventKind::FieldUpdated, EventKind::NodeError],
+            "test-listener",
+        );
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        insert_test_node(&manager);
+
+        let error = manager
+            .handle_can_message_from_node(
+                message_from_node(5),
+                CanMessage::FieldGetRes {
+                    payload: FieldGetResPayload {
+                        field_id: 10,
+                        field_status: FieldStatus::NotFound,
+                        value: CanDataValue::Raw(vec![0, 0]),
+                    },
+                },
+            )
+            .expect_err("a failed field get response should be an error");
+        assert!(format!("{error:#}").contains("ECU:pressure_adc"));
+
+        assert_eq!(
+            manager.try_get_raw_value("ECU:pressure_adc").unwrap(),
+            Some(CanDataValue::UInt16(198)),
+            "the cached value must not change"
+        );
+        match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+            Event::NodeError {
+                node_id: 5,
+                field_id: Some(10),
+                message,
+            } => assert!(message.contains("NotFound")),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(rx.try_recv().is_err(), "no field update should be emitted");
+    }
+
+    #[test]
+    fn parameter_set_confirmation_updates_cached_value() {
+        for status in [
+            ParameterSetStatus::Success,
+            ParameterSetStatus::NodeToNodeModification,
+        ] {
+            let dispatcher = EventDispatcher::new();
+            let (tx, rx) = mpsc::channel();
+            dispatcher.subscribe(
+                tx,
+                vec![EventKind::FieldUpdated, EventKind::NodeError],
+                "test-listener",
+            );
+            let manager = NodeManager::new(&dispatcher, test_mapping());
+            insert_test_node(&manager);
+
+            manager
+                .handle_can_message_from_node(
+                    message_from_node(5),
+                    CanMessage::ParameterSetConfirmation {
+                        payload: ParameterSetConfirmationPayload {
+                            parameter_id: 20,
+                            status,
+                            value: CanDataValue::Raw(vec![42]),
+                        },
+                    },
+                )
+                .expect("confirmation should be handled");
+
+            assert_eq!(
+                manager.try_get_raw_value("ECU:valve_raw").unwrap(),
+                Some(CanDataValue::UInt8(42))
+            );
+            match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+                Event::FieldUpdated(update) => {
+                    assert_eq!(update.source, FieldUpdateSource::ParameterSetConfirmation);
+                    assert_eq!(
+                        update.field.key,
+                        FieldKey {
+                            node_id: 5,
+                            field_id: 20,
+                        }
+                    );
+                    assert_eq!(update.value, CanDataValue::UInt8(42));
+                }
+                other => panic!("unexpected event for {status:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_parameter_set_reports_error_and_keeps_cached_value() {
+        for (status, parameter_id, field_description) in [
+            (ParameterSetStatus::ParameterLocked, 20, "ECU:valve_raw"),
+            (ParameterSetStatus::InvalidParameterID, 99, "ECU field 99"),
+        ] {
+            let dispatcher = EventDispatcher::new();
+            let (tx, rx) = mpsc::channel();
+            dispatcher.subscribe(
+                tx,
+                vec![EventKind::FieldUpdated, EventKind::NodeError],
+                "test-listener",
+            );
+            let manager = NodeManager::new(&dispatcher, test_mapping());
+            insert_test_node(&manager);
+
+            manager
+                .handle_can_message_from_node(
+                    message_from_node(5),
+                    CanMessage::ParameterSetConfirmation {
+                        payload: ParameterSetConfirmationPayload {
+                            parameter_id,
+                            status,
+                            value: CanDataValue::Raw(vec![42]),
+                        },
+                    },
+                )
+                .expect_err("a rejected write should be an error");
+
+            assert_eq!(manager.try_get_raw_value("ECU:valve_raw").unwrap(), None);
+            match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+                Event::NodeError {
+                    node_id: 5,
+                    field_id,
+                    message,
+                } => {
+                    assert_eq!(field_id, Some(parameter_id));
+                    assert!(message.contains(field_description), "{message}");
+                    assert!(message.contains(&format!("{status:?}")), "{message}");
+                }
+                other => panic!("unexpected event for {status:?}: {other:?}"),
+            }
+            assert!(rx.try_recv().is_err(), "no field update should be emitted");
+        }
+    }
+
+    #[test]
     fn writes_mapped_parameter_values_as_raw_can_values() {
         let dispatcher = EventDispatcher::new();
         let (tx, rx) = mpsc::channel();
@@ -696,7 +1534,7 @@ mod tests {
         insert_test_node(&manager);
 
         manager
-            .set_mapped_value("valve_opening", 60.0)
+            .set_mapped_value(&field_selector("valve_opening"), 60.0)
             .expect("mapped parameter should be writable");
 
         assert_eq!(
@@ -715,7 +1553,7 @@ mod tests {
         insert_test_node(&manager);
 
         manager
-            .set_raw_value("valve_opening", json!(42))
+            .set_raw_value(&field_selector("valve_opening"), json!(42))
             .expect("raw parameter should be writable");
 
         assert_eq!(receive_parameter_set(&rx), (5, 20, CanDataValue::UInt8(42)));
@@ -780,7 +1618,7 @@ mod tests {
         insert_test_node(&manager);
 
         manager
-            .request_value("tank_pressure")
+            .request_value(&field_selector("tank_pressure"))
             .expect("mapped field should be requestable");
 
         let event = rx
@@ -809,7 +1647,7 @@ mod tests {
         insert_test_node(&manager);
 
         let err = manager
-            .set_mapped_value("tank_pressure", 10.0)
+            .set_mapped_value(&field_selector("tank_pressure"), 10.0)
             .expect_err("telemetry mappings should not be writable");
         assert!(err.to_string().contains("is not writable"));
 
@@ -819,7 +1657,7 @@ mod tests {
         ));
 
         let err = manager
-            .set_raw_value("tank_pressure", json!(1))
+            .set_raw_value(&field_selector("tank_pressure"), json!(1))
             .expect_err("telemetry mappings should not be writable");
         assert!(err.to_string().contains("is not writable"));
 
@@ -838,7 +1676,11 @@ mod tests {
         let manager = NodeManager::new(&dispatcher, test_mapping());
         insert_test_node(&manager);
 
-        assert!(manager.set_mapped_value("valve_opening", f64::NAN).is_err());
+        assert!(
+            manager
+                .set_mapped_value(&field_selector("valve_opening"), f64::NAN)
+                .is_err()
+        );
         assert!(matches!(
             rx.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)
@@ -855,7 +1697,7 @@ mod tests {
         insert_test_node(&manager);
 
         let err = manager
-            .set_mapped_value("valve_opening", 1000.0)
+            .set_mapped_value(&field_selector("valve_opening"), 1000.0)
             .expect_err("out of range values should fail");
         assert!(err.to_string().contains("out of range"));
 
@@ -875,7 +1717,7 @@ mod tests {
         insert_test_node(&manager);
 
         let err = manager
-            .set_mapped_value("valve_opening", 10.1)
+            .set_mapped_value(&field_selector("valve_opening"), 10.1)
             .expect_err("fractional inverse-mapped raw values should fail");
         assert!(err.to_string().contains("is not an integer"));
 
@@ -895,7 +1737,7 @@ mod tests {
         insert_test_node(&manager);
 
         let err = manager
-            .request_value("tank_temp")
+            .request_value(&field_selector("tank_temp"))
             .expect_err("unregistered mappings should error");
         assert_eq!(err.to_string(), "mapped field tank_temp is not registered");
 
@@ -911,11 +1753,7 @@ mod tests {
 
         let dispatcher = EventDispatcher::new();
         let (tx, rx) = mpsc::channel();
-        dispatcher.subscribe(
-            tx,
-            vec![EventKind::NodeFieldUpdated],
-            "test-node-field-updated",
-        );
+        dispatcher.subscribe(tx, vec![EventKind::FieldUpdated], "test-field-updated");
 
         let manager = NodeManager::new(&dispatcher, Mapping::default());
         insert_two_field_test_node(&manager);
@@ -952,24 +1790,25 @@ mod tests {
         let evt1 = rx.recv_timeout(Duration::from_millis(200)).unwrap();
         let evt2 = rx.recv_timeout(Duration::from_millis(200)).unwrap();
 
-        let mut logs = vec![];
+        let mut updates = vec![];
         for evt in [evt1, evt2] {
             match evt {
-                Event::NodeFieldUpdated(log) => logs.push(log),
+                Event::FieldUpdated(update) => updates.push(update),
                 other => panic!("unexpected event: {other:?}"),
             }
         }
-        logs.sort_by_key(|l| l.field_id);
+        updates.sort_by_key(|update| update.field.key.field_id);
 
-        assert_eq!(logs[0].node_id, 5);
-        assert_eq!(logs[0].field_id, 10);
-        assert_eq!(logs[0].field_name, "a");
-        assert_eq!(logs[0].field_value, serde_json::json!(0x1234u16));
+        assert_eq!(updates[0].field.key.node_id, 5);
+        assert_eq!(updates[0].field.key.field_id, 10);
+        assert_eq!(updates[0].field.raw_field_name, "a");
+        assert_eq!(updates[0].value, CanDataValue::UInt16(0x1234));
+        assert_eq!(updates[0].source, FieldUpdateSource::TelemetryUpdate);
 
-        assert_eq!(logs[1].node_id, 5);
-        assert_eq!(logs[1].field_id, 11);
-        assert_eq!(logs[1].field_name, "b");
-        assert_eq!(logs[1].field_value, serde_json::json!(0x89ABCDEFu32));
+        assert_eq!(updates[1].field.key.node_id, 5);
+        assert_eq!(updates[1].field.key.field_id, 11);
+        assert_eq!(updates[1].field.raw_field_name, "b");
+        assert_eq!(updates[1].value, CanDataValue::UInt32(0x89ABCDEF));
     }
 
     #[test]
@@ -1045,6 +1884,53 @@ raw_field = "pump_enable_raw"
         .expect("mapping should parse")
     }
 
+    fn announce_node(
+        manager: &NodeManager<'_>,
+        node_id: u8,
+        name: &str,
+        telemetry_count: u8,
+        parameter_count: u8,
+    ) -> Result<()> {
+        manager.handle_node_info_announcement(
+            message_from_node(node_id),
+            NodeInfoResPayload {
+                tel_count: telemetry_count,
+                par_count: parameter_count,
+                firmware_hash: 0,
+                liquid_hash: 0,
+                device_name: liquidcan::payloads::CanString::<53>::try_from(name).unwrap(),
+            },
+        )
+    }
+
+    fn register_field(
+        manager: &NodeManager<'_>,
+        node_id: u8,
+        field_id: u8,
+        name: &str,
+        is_telemetry: bool,
+    ) -> Result<()> {
+        manager.handle_field_registration(
+            message_from_node(node_id),
+            FieldRegistrationPayload {
+                field_id,
+                field_type: CanDataType::UInt8,
+                field_name: liquidcan::payloads::CanString::<61>::try_from(name).unwrap(),
+            },
+            is_telemetry,
+        )
+    }
+
+    fn message_from_node(node_id: u8) -> CanMessageId {
+        CanMessageId::new()
+            .with_sender_id(node_id)
+            .with_receiver_id(liquidcan::NODE_ID_SERVER)
+    }
+
+    fn field_selector(name: &str) -> FieldSelector {
+        FieldSelector::from_name(name).expect("test field name should be valid")
+    }
+
     fn receive_parameter_set(rx: &mpsc::Receiver<Event>) -> (u8, u8, CanDataValue) {
         let event = rx
             .recv_timeout(Duration::from_millis(200))
@@ -1089,7 +1975,7 @@ raw_field = "pump_enable_raw"
             },
         );
         node.values
-            .insert(10, (Utc::now(), CanDataValue::UInt16(198)));
+            .insert(10, (clock::now(), CanDataValue::UInt16(198)));
 
         manager.can_nodes.insert(5, node);
     }

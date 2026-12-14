@@ -28,7 +28,7 @@ pub fn spawn_logging_worker<'a>(
         PgConnection::establish(&database_url).context("failed to connect to database")?;
     let (tx, rx) = mpsc::channel::<events::Event>();
 
-    let events = vec![EventKind::Shutdown, EventKind::NodeFieldUpdated];
+    let events = vec![EventKind::Shutdown, EventKind::FieldUpdated];
     event_dispatcher.subscribe(tx, events, "Database logging thread");
 
     scope.spawn(move || {
@@ -39,8 +39,8 @@ pub fn spawn_logging_worker<'a>(
 
         loop {
             match rx.recv_timeout(flush_timeout) {
-                Ok(Event::NodeFieldUpdated(log)) => {
-                    batch.push(log);
+                Ok(Event::FieldUpdated(update)) => {
+                    batch.push(FieldLog::from(update.as_ref()));
                     if batch.len() < batch_size_limit {
                         continue;
                     }
@@ -99,9 +99,9 @@ fn flush_batch(conn: &mut PgConnection, batch: &mut Vec<FieldLog>) -> Result<()>
 mod tests {
     use std::{thread, time::Duration};
 
-    use chrono::Utc;
     use diesel::{QueryDsl, RunQueryDsl, dsl::count_star};
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+    use jiff::Timestamp;
     use serde_json::json;
     use testcontainers::{
         GenericImage, ImageExt,
@@ -117,12 +117,19 @@ mod tests {
     fn flush_batch_inserts_logs_into_timescaledb() {
         let (_container, database_url) = start_timescaledb_test_database();
         let mut conn = connect_with_retry(&database_url);
+        // 2024-03-09T16:00:01.234Z
+        let timestamp = Timestamp::from_millisecond(1_710_000_001_234).unwrap();
         let mut batch = vec![FieldLog {
-            timestamp: Utc::now(),
+            timestamp,
             node_id: 7,
             field_id: 11,
             field_name: "temperature".into(),
             field_value: json!(42),
+            node_name: "ECU".into(),
+            mapped_name: Some("tank_temperature".into()),
+            field_kind: "telemetry".into(),
+            data_type: "uint16".into(),
+            source: "telemetry_update".into(),
         }];
 
         flush_batch(&mut conn, &mut batch).expect("batch insert should succeed");
@@ -135,6 +142,83 @@ mod tests {
             .expect("row count query should succeed");
 
         assert_eq!(row_count, 1);
+
+        // Postgres must see the same instant that was written...
+        let stored_millis = field_logs::table
+            .select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "(extract(epoch from timestamp) * 1000)::bigint",
+            ))
+            .first::<i64>(&mut conn)
+            .expect("timestamp query should succeed");
+        assert_eq!(stored_millis, 1_710_000_001_234);
+
+        // ...and reading it back must give the original timestamp.
+        let stored = field_logs::table
+            .select(field_logs::timestamp)
+            .first::<Timestamp>(&mut conn)
+            .expect("timestamp query should succeed");
+        assert_eq!(stored, timestamp);
+
+        let metadata = field_logs::table
+            .select((
+                field_logs::node_name,
+                field_logs::mapped_name,
+                field_logs::field_kind,
+                field_logs::data_type,
+                field_logs::source,
+            ))
+            .first::<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )>(&mut conn)
+            .expect("metadata query should succeed");
+        assert_eq!(
+            metadata,
+            (
+                Some("ECU".into()),
+                Some("tank_temperature".into()),
+                Some("telemetry".into()),
+                Some("uint16".into()),
+                Some("telemetry_update".into()),
+            )
+        );
+    }
+
+    #[test]
+    fn field_log_from_update_contains_field_metadata() {
+        use crate::nodes::{FieldDescriptor, FieldKey, FieldKind, FieldUpdate, FieldUpdateSource};
+        use liquidcan::payloads::{CanDataType, CanDataValue};
+
+        let timestamp = Timestamp::from_second(100).unwrap();
+        let log = FieldLog::from(&FieldUpdate {
+            field: FieldDescriptor {
+                key: FieldKey {
+                    node_id: 5,
+                    field_id: 20,
+                },
+                node_name: "ECU".into(),
+                raw_field_name: "valve_raw".into(),
+                mapped_name: Some("valve_opening".into()),
+                kind: FieldKind::Parameter,
+                data_type: CanDataType::UInt8,
+            },
+            timestamp,
+            value: CanDataValue::UInt8(100),
+            source: FieldUpdateSource::ParameterSetConfirmation,
+        });
+
+        assert_eq!(log.timestamp, timestamp);
+        assert_eq!((log.node_id, log.field_id), (5, 20));
+        assert_eq!(log.field_name, "valve_raw");
+        assert_eq!(log.field_value, json!(100));
+        assert_eq!(log.node_name, "ECU");
+        assert_eq!(log.mapped_name.as_deref(), Some("valve_opening"));
+        assert_eq!(log.field_kind, "parameter");
+        assert_eq!(log.data_type, "uint8");
+        assert_eq!(log.source, "parameter_set_confirmation");
     }
 
     fn start_timescaledb_test_database() -> (testcontainers::Container<GenericImage>, String) {

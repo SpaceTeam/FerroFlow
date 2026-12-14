@@ -242,9 +242,11 @@ mod tests {
     fn test_run_sequence_execution_completes() {
         let event_dispatcher = events::EventDispatcher::new();
         let (tx, rx) = mpsc::channel();
-        event_dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-send-listener");
         let node_manager = nodes::NodeManager::new(&event_dispatcher, load_mapping());
         register_sequence_test_node(&node_manager);
+        // Subscribe after registering, so the parameter requests sent on registration are not
+        // mistaken for messages sent by the sequence.
+        event_dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-send-listener");
 
         thread::scope(|scope| {
             let mut runner = SequenceRunner::new(&node_manager, scope);
@@ -309,9 +311,11 @@ mod tests {
     fn test_run_sequence_abort() {
         let event_dispatcher = events::EventDispatcher::new();
         let (tx, rx) = mpsc::channel();
-        event_dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-send-listener");
         let node_manager = nodes::NodeManager::new(&event_dispatcher, load_mapping());
         register_sequence_test_node(&node_manager);
+        // Subscribe after registering, so the parameter requests sent on registration are not
+        // mistaken for messages sent by the sequence.
+        event_dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-send-listener");
 
         thread::scope(|scope| {
             let mut runner = SequenceRunner::new(&node_manager, scope);
