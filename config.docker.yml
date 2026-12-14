@@ -1,6 +1,7 @@
 can_bus_interfaces:
   - can0
-heartbeat_period: 1
+heartbeat:
+  period: 1
 database_url: postgres://postgres:ferroflow@127.0.0.1:5432/ferroflow
 mapping_path: /app/mappings
 webserver_socket:

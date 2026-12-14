@@ -1,0 +1,21 @@
+can_bus_interfaces:
+  - can0
+
+heartbeat:
+  period: 1
+  backoff_multiplier: 2
+  max_period: 60
+  max_unanswered: 5
+
+# Leave empty to disable database logging.
+database_url: ""
+
+# Directory with mapping .toml files. Leave empty to run without mappings.
+mapping_path: ""
+
+# Connection to the webserver; see src/socket/PROTOCOL.md.
+webserver_socket:
+  enabled: false
+  host: 127.0.0.1
+  port: 8080
+  reconnect_period_ms: 3000

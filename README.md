@@ -69,6 +69,10 @@ ferroflow-vcan down vcan0
 
 ## Development
 
+### Runtime Configuration
+
+Ferroflow reads `config.yml` on startup. An example can be found at `config.example.yml`.
+
 ### Mapping Configuration
 
 `mapping_path` in `config.yml` points to a directory containing `.toml` files, which are loaded in sorted order and validated together.

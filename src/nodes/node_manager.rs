@@ -18,13 +18,14 @@ use jiff::Timestamp;
 use liquidcan::{
     CanMessage, CanMessageId,
     payloads::{
-        CanDataValue, FieldGetResPayload, FieldRegistrationPayload, FieldStatus, HeartbeatPayload,
+        CanDataValue, FieldGetResPayload, FieldRegistrationPayload, FieldStatus,
         NodeInfoResPayload, ParameterSetConfirmationPayload, ParameterSetStatus,
         TelemetryGroupDefinitionPayload, TelemetryGroupUpdatePayload,
     },
 };
 
 use super::can_node::{CanNode, FieldInfo, RegistrationInfo, TelemetryGroupDefinition};
+use crate::nodes::heartbeat;
 use crate::nodes::mapping::{LogicalValue, MappedValue, Mapping, can_data_value_to_f64};
 use crate::nodes::{FieldKey, FieldSelector, FieldUpdate, FieldUpdateSource};
 use crate::{common, events};
@@ -86,7 +87,9 @@ impl<'a> NodeManager<'a> {
             CanMessage::ParameterSetConfirmation { payload } => {
                 self.handle_parameter_set_confirmation(message_id, payload)
             }
-            CanMessage::HeartbeatRes { payload } => self.handle_heartbeat_res(message_id, payload),
+            CanMessage::HeartbeatRes { payload } => {
+                heartbeat::handle_heartbeat_res(self, message_id, payload)
+            }
             _ => bail!(
                 "received unsupported CAN message from node {}: {:?}",
                 message_id.sender_id(),
@@ -511,58 +514,6 @@ impl<'a> NodeManager<'a> {
         }
     }
 
-    pub fn handle_heartbeat_res(
-        &self,
-        can_msg_id: CanMessageId,
-        payload: HeartbeatPayload,
-    ) -> Result<()> {
-        let timestamp = clock::now();
-        let node_id = can_msg_id.sender_id();
-
-        let node = self.can_nodes.get(&node_id).with_context(|| {
-            format!(
-                "received heartbeat response for node {} but it is not registered",
-                node_id
-            )
-        })?;
-
-        let mut latest_heartbeat = node
-            .latest_heartbeat_received
-            .write()
-            .map_err(|error| anyhow!("RwLock was poisoned: {}", error))?;
-
-        *latest_heartbeat = Some((timestamp, payload.counter));
-
-        Ok(())
-    }
-
-    pub fn dispatch_heartbeat_requests(&self) -> Result<()> {
-        for node_entry in self.can_nodes.iter() {
-            let node_id = *node_entry.key();
-            let mut latest_heartbeat_sent = node_entry
-                .latest_heartbeat_sent
-                .write()
-                .map_err(|error| anyhow!("RwLock was poisoned: {}", error))?;
-
-            let next_heartbeat = latest_heartbeat_sent
-                .map(|(_, counter)| counter + 1)
-                .unwrap_or(0);
-
-            *latest_heartbeat_sent = Some((clock::now(), next_heartbeat));
-
-            self.event_dispatcher
-                .dispatch(events::Event::SendCanMessage {
-                    receiver_node_id: node_id,
-                    message: CanMessage::HeartbeatReq {
-                        payload: HeartbeatPayload {
-                            counter: next_heartbeat,
-                        },
-                    },
-                });
-        }
-
-        Ok(())
-    }
     pub fn get_nodes(&self) -> &DashMap<u8, CanNode> {
         &self.can_nodes
     }

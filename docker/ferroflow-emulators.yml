@@ -5,7 +5,8 @@
 #   sudo ip link set up vcan0
 can_bus_interfaces:
   - vcan0
-heartbeat_period: 1
+heartbeat:
+  period: 1
 # Empty disables DB logging for this emulator-only setup.
 database_url: ""
 # Semantic mapping from the generic emulator field names to node-specific names.
