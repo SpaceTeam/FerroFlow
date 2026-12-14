@@ -8,6 +8,7 @@ pub use snapshots::{FieldValueSnapshot, NodeSnapshot, NodeValuesSnapshot};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::anyhow;
@@ -30,6 +31,17 @@ use crate::nodes::mapping::{LogicalValue, MappedValue, Mapping, can_data_value_t
 use crate::nodes::{FieldKey, FieldSelector, FieldUpdate, FieldUpdateSource};
 use crate::{common, events};
 
+/// How often FerroFlow asks a node it doesn't know to register, at most.
+const REGISTRATION_REQUEST_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Whether `node_id` can belong to a client node; LiquidCAN reserves the others.
+fn is_client_node_id(node_id: u8) -> bool {
+    !matches!(
+        node_id,
+        liquidcan::NODE_ID_INVALID | liquidcan::NODE_ID_SERVER | liquidcan::NODE_ID_BROADCAST
+    )
+}
+
 /// Manages the CAN nodes connected to FerroFlow.
 ///
 /// By convention, methods taking a `field_name` argument expect either
@@ -41,6 +53,8 @@ pub struct NodeManager<'a> {
 
     // Nodes that did not yet receive all their field registrations.
     registering_nodes: Mutex<HashMap<u8, CanNode>>,
+    /// When FerroFlow last asked a node it didn't know to register, to limit how often it asks.
+    registration_requests: Mutex<HashMap<u8, Instant>>,
     event_dispatcher: &'a events::EventDispatcher,
 }
 
@@ -50,6 +64,7 @@ impl<'a> NodeManager<'a> {
             mapping,
             can_nodes: DashMap::new(),
             registering_nodes: Mutex::new(HashMap::new()),
+            registration_requests: Mutex::new(HashMap::new()),
             event_dispatcher,
         }
     }
@@ -67,6 +82,18 @@ impl<'a> NodeManager<'a> {
         message_id: CanMessageId,
         message: CanMessage,
     ) -> Result<()> {
+        let node_id = message_id.sender_id();
+        if !matches!(message, CanMessage::NodeInfoAnnouncement { .. }) {
+            // A node FerroFlow doesn't know: e.g. one that was removed for missing heartbeats
+            // while it was still running, one whose announcement was missed, or one that was
+            // rejected. It doesn't know it isn't registered, so ask it to register. A rejected
+            // node is then rejected (and reported) again until the conflict is fixed.
+            if is_client_node_id(node_id) && !self.is_registered_or_registering(node_id)? {
+                self.request_registration(node_id, Instant::now())?;
+                return Ok(());
+            }
+        }
+
         match message {
             CanMessage::NodeInfoAnnouncement { payload } => {
                 self.handle_node_info_announcement(message_id, payload)
@@ -558,6 +585,41 @@ impl<'a> NodeManager<'a> {
                 .dispatch(events::Event::NodeListUpdated);
         }
         self.report_node_error(node_id, None, message)
+    }
+
+    fn is_registered_or_registering(&self, node_id: u8) -> Result<bool> {
+        Ok(self.can_nodes.contains_key(&node_id)
+            || self
+                .registering_nodes
+                .lock()
+                .map_err(|e| anyhow!("Mutex was poisoned: {}", e))?
+                .contains_key(&node_id))
+    }
+
+    /// Asks a node to announce itself, at most once per `REGISTRATION_REQUEST_INTERVAL`, since an
+    /// unregistered node keeps sending (e.g. telemetry) until it does.
+    fn request_registration(&self, node_id: u8, now: Instant) -> Result<()> {
+        let mut last_requests = self
+            .registration_requests
+            .lock()
+            .map_err(|e| anyhow!("Mutex was poisoned: {}", e))?;
+        if let Some(last_request) = last_requests.get(&node_id)
+            && now.duration_since(*last_request) < REGISTRATION_REQUEST_INTERVAL
+        {
+            return Ok(());
+        }
+        last_requests.insert(node_id, now);
+        drop(last_requests);
+
+        eprintln!(
+            "received a message from node {node_id}, which is not registered; asking it to register"
+        );
+        self.event_dispatcher
+            .dispatch(events::Event::SendCanMessage {
+                receiver_node_id: node_id,
+                message: CanMessage::NodeInfoReq,
+            });
+        Ok(())
     }
 
     /// Returns the ID of another node, registered or still registering, that uses `name`.
@@ -1063,6 +1125,141 @@ raw_field = "valve_raw"
 
         announce_node(&manager, 6, "ECU", 0, 0).expect("the name is free now");
         assert!(manager.get_nodes().get(&6).is_some());
+    }
+
+    fn field_get_response() -> CanMessage {
+        CanMessage::FieldGetRes {
+            payload: FieldGetResPayload {
+                field_id: 1,
+                field_status: FieldStatus::Ok,
+                value: CanDataValue::Raw(vec![1]),
+            },
+        }
+    }
+
+    fn received_registration_requests(rx: &mpsc::Receiver<Event>) -> Vec<u8> {
+        let mut node_ids = Vec::new();
+        while let Ok(event) = rx.recv_timeout(Duration::from_millis(50)) {
+            if let Event::SendCanMessage {
+                receiver_node_id,
+                message: CanMessage::NodeInfoReq,
+            } = event
+            {
+                node_ids.push(receiver_node_id);
+            }
+        }
+        node_ids
+    }
+
+    #[test]
+    fn unknown_node_is_asked_to_register() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+
+        for _ in 0..3 {
+            manager
+                .handle_can_message_from_node(message_from_node(7), field_get_response())
+                .expect("messages from unknown nodes are not errors");
+        }
+
+        assert_eq!(
+            received_registration_requests(&rx),
+            vec![7],
+            "a burst of messages leads to a single request"
+        );
+    }
+
+    #[test]
+    fn registration_requests_are_rate_limited_per_node() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        let start = Instant::now();
+
+        manager.request_registration(7, start).unwrap();
+        manager
+            .request_registration(7, start + Duration::from_secs(1))
+            .unwrap();
+        manager
+            .request_registration(8, start + Duration::from_secs(1))
+            .unwrap();
+        manager
+            .request_registration(7, start + REGISTRATION_REQUEST_INTERVAL)
+            .unwrap();
+
+        assert_eq!(received_registration_requests(&rx), vec![7, 8, 7]);
+    }
+
+    #[test]
+    fn removed_node_that_is_still_running_registers_again() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        // With a threshold of 0, any node counts as unresponsive.
+        assert!(manager.remove_unresponsive_node(5, 0));
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-listener");
+
+        // The node keeps sending, not knowing it was removed.
+        manager
+            .handle_can_message_from_node(message_from_node(5), field_get_response())
+            .unwrap();
+        assert_eq!(received_registration_requests(&rx), vec![5]);
+
+        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        assert!(manager.get_nodes().get(&5).is_some());
+    }
+
+    #[test]
+    fn registering_and_reserved_senders_are_not_asked_to_register() {
+        let dispatcher = EventDispatcher::new();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-listener");
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+
+        // A node in the middle of registering is not unknown.
+        announce_node(&manager, 5, "ECU", 1, 0).unwrap();
+        manager
+            .handle_can_message_from_node(
+                message_from_node(5),
+                CanMessage::TelemetryValueRegistration {
+                    payload: FieldRegistrationPayload {
+                        field_id: 1,
+                        field_type: CanDataType::UInt8,
+                        field_name: liquidcan::payloads::CanString::<61>::try_from("x").unwrap(),
+                    },
+                },
+            )
+            .expect("field registration should be handled");
+
+        // IDs reserved by LiquidCAN never belong to client nodes.
+        manager
+            .handle_can_message_from_node(
+                message_from_node(liquidcan::NODE_ID_SERVER),
+                field_get_response(),
+            )
+            .expect_err("a message from the server ID is handled as before");
+
+        assert_eq!(received_registration_requests(&rx), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn rejected_node_is_asked_to_register_again() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        announce_node(&manager, 6, "ECU", 0, 0).unwrap_err();
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::SendCanMessage], "test-listener");
+
+        // The rejected node keeps sending, so it is treated like any node FerroFlow doesn't know.
+        manager
+            .handle_can_message_from_node(message_from_node(6), field_get_response())
+            .unwrap();
+        assert_eq!(received_registration_requests(&rx), vec![6]);
     }
 
     #[test]

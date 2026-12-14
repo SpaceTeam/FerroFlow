@@ -47,6 +47,8 @@ The lasting rules live in [architecture.md](architecture.md).
   `prev_timestamp`.
 - PR 20 (heartbeat backoff, removal of unresponsive nodes) is merged; removal goes through
   `NodeManager` and is reported to the webserver.
+- Nodes FerroFlow doesn't know (e.g. removed while still running) are asked to register again
+  when they send a message.
 - Duplicate node names are rejected.
 
 ## Deferred

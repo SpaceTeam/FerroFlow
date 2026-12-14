@@ -57,9 +57,9 @@ Logical values are defined in the mapping configuration and can be used to categ
 telemetry and telemetry_delta contain only fields registered as telemetry.
 
 # Node liveness
-FerroFlow sends heartbeat requests to every registered node, backing off exponentially while they go unanswered (see `heartbeat` in `config.example.yml`). After `max_unanswered` unanswered requests the node is removed; the webserver gets a `nodes` update and an `error` message. A node that comes back simply registers again.
+FerroFlow sends heartbeat requests to every registered node, backing off exponentially while they go unanswered (see `heartbeat` in `config.example.yml`). After `max_unanswered` unanswered requests the node is removed; the webserver gets a `nodes` update and an `error` message. A node that comes back simply registers again. If FerroFlow receives a message from a node it doesn't know (for example one that was removed while it was still running, or whose announcement was missed), it sends that node a `NodeInfoReq` so it registers again, at most once every 5 seconds per node.
 
-A node that announces a name already used by a node with a different ID is rejected and reported.
+A node that announces a name already used by a node with a different ID is rejected and reported. Since the rejected node keeps sending, it is asked to register again like any unknown node (every 5 seconds), so the error is reported again until the conflict is fixed, and the node registers once the name is free.
 
 # Parameters
 Nodes don't send parameter values on their own, so FerroFlow requests all parameters of a node as soon as it finishes registering. The socket sends the latest parameter values as a `parameters` message at connection and on request; changes arrive as `field_get_response` and `parameter_set_confirmation` messages.
