@@ -63,6 +63,7 @@ The lasting rules live in [architecture.md](architecture.md).
 | Bounded channels and backpressure | No observed problem yet; needs a policy per consumer (database lossless, socket coalescing). |
 | Validating sequence field references before a sequence starts | Separate task. Today `get_value` turns configuration errors into "no value yet". |
 | Hiding the `DashMap` returned by `NodeManager::get_nodes` | Mostly used by tests; low impact. |
+| Spacing out the parameter requests after a node registers | They are sent all at once, which could overwhelm the bus or the node if it has many parameters. Not a problem so far. |
 | A unique hardware ID in LiquidCAN's node info announcement | Needs a protocol change. It would reliably detect two boards sharing a node ID, which duplicate heartbeat answers only catch most of the time. |
 
 ## Decisions

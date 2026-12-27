@@ -1108,9 +1108,18 @@ raw_field = "valve_raw"
     fn same_node_announcing_its_name_again_is_not_a_duplicate() {
         let dispatcher = EventDispatcher::new();
         let manager = NodeManager::new(&dispatcher, Mapping::default());
-        announce_node(&manager, 5, "ECU", 0, 0).unwrap();
+        // Registers node 5 as "ECU" with fields and a cached value.
+        insert_test_node(&manager);
+        assert!(manager.get_raw_value("ECU:pressure_adc").is_some());
+
         announce_node(&manager, 5, "ECU", 0, 0).expect("a node may register again");
         assert_eq!(manager.get_nodes().len(), 1);
+
+        // The new registration replaces the old one, including its fields and cached values.
+        let node = manager.get_nodes().get(&5).unwrap();
+        assert!(node.telemetry_fields.is_empty());
+        assert!(node.parameter_fields.is_empty());
+        assert!(node.values.is_empty());
     }
 
     #[test]
