@@ -34,9 +34,7 @@ impl NodeManager<'_> {
                 let mapped_kind = mapping.mapping_entry.field_type;
                 ensure!(
                     registered_kind == mapped_kind,
-                    "mapping {mapped_name} is declared as {} but {node_name}:{raw_field_name} is registered as {}",
-                    mapped_kind.as_str(),
-                    registered_kind.as_str()
+                    "mapping {mapped_name} is declared as {mapped_kind:?} but {node_name}:{raw_field_name} is registered as {registered_kind:?}"
                 );
                 Ok(key)
             }

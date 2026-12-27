@@ -21,8 +21,8 @@ use crate::{
     config::WebserverSocketConfig,
     events::{self, Event, EventKind},
     nodes::{
-        FieldKey, FieldSelector, FieldUpdate, FieldUpdateSource, FieldValueSnapshot, NodeManager,
-        NodeValuesSnapshot,
+        FieldKey, FieldKind, FieldSelector, FieldUpdate, FieldUpdateSource, FieldValueSnapshot,
+        NodeManager, NodeValuesSnapshot,
     },
 };
 
@@ -384,7 +384,7 @@ fn send_nodes_message(stream: &mut TcpStream, node_manager: &NodeManager<'_>) ->
                     name: field.name,
                     raw_name: field.raw_name,
                     mapped_name: field.mapped_name,
-                    kind: field.kind.as_str(),
+                    kind: field.kind,
                 })
                 .collect(),
         })
@@ -670,7 +670,7 @@ struct FieldContent {
     raw_name: String,
     mapped_name: Option<String>,
     #[serde(rename = "type")]
-    kind: &'static str,
+    kind: FieldKind,
 }
 
 /// A single field value, as sent in `field_get_response` and `parameter_set_confirmation`.

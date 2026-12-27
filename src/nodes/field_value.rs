@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use jiff::Timestamp;
 use liquidcan::payloads::{CanDataType, CanDataValue};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Identifies a registered field within the current FerroFlow runtime.
 ///
@@ -14,21 +14,13 @@ pub struct FieldKey {
 }
 
 /// Describes whether a registered field is telemetry or a writable parameter.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, diesel::types::Enum)]
 #[serde(rename_all = "lowercase")]
+#[diesel(sql_type = diesel::sql_types::Text)]
+#[diesel(rename_all = "lowercase")]
 pub enum FieldKind {
     Parameter,
     Telemetry,
-}
-
-impl FieldKind {
-    /// The lowercase name used in mapping files, socket messages and the database.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FieldKind::Parameter => "parameter",
-            FieldKind::Telemetry => "telemetry",
-        }
-    }
 }
 
 /// Describes a registered field and its optional application-facing alias.
@@ -50,25 +42,17 @@ impl FieldDescriptor {
 }
 
 /// What caused a field update.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, diesel::types::Enum)]
+#[diesel(sql_type = diesel::sql_types::Text)]
+#[diesel(rename_all = "snake_case")]
 pub enum FieldUpdateSource {
     /// A periodic telemetry group update from the node.
     TelemetryUpdate,
     /// A node's answer to a field get request.
+    #[diesel(rename = "field_get_response")]
     FieldGetRes,
     /// A node's confirmation of a parameter write.
     ParameterSetConfirmation,
-}
-
-impl FieldUpdateSource {
-    /// The name used in the database.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            FieldUpdateSource::TelemetryUpdate => "telemetry_update",
-            FieldUpdateSource::FieldGetRes => "field_get_response",
-            FieldUpdateSource::ParameterSetConfirmation => "parameter_set_confirmation",
-        }
-    }
 }
 
 /// A new value of a registered field, as it was stored in the cache.

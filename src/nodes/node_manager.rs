@@ -1038,7 +1038,7 @@ raw_field = "valve_raw"
             .expect_err("a mapping with the wrong type should not resolve");
         assert!(
             format!("{error:#}")
-                .contains("declared as telemetry but ECU:valve_raw is registered as parameter"),
+                .contains("declared as Telemetry but ECU:valve_raw is registered as Parameter"),
             "{error:#}"
         );
 

@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub use self::models::FieldLog;
+pub use self::models::{DataType, FieldLog};
 use crate::events::EventKind;
 use crate::{
     db::timescale_schema::field_logs,
@@ -44,9 +44,7 @@ pub fn spawn_logging_worker<'a>(
 
         loop {
             let event = match flush_at {
-                Some(flush_at) => {
-                    rx.recv_timeout(flush_at.duration_since(Instant::now()))
-                }
+                Some(flush_at) => rx.recv_timeout(flush_at.duration_since(Instant::now())),
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
 
@@ -112,6 +110,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::nodes::{FieldKind, FieldUpdateSource};
 
     const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations");
 
@@ -129,9 +128,9 @@ mod tests {
             field_value: json!(42),
             node_name: "ECU".into(),
             mapped_name: Some("tank_temperature".into()),
-            field_kind: "telemetry".into(),
-            data_type: "uint16".into(),
-            source: "telemetry_update".into(),
+            field_kind: FieldKind::Telemetry,
+            data_type: DataType::UInt16,
+            source: FieldUpdateSource::TelemetryUpdate,
         }];
 
         flush_batch(&mut conn, &mut batch).expect("batch insert should succeed");
@@ -189,9 +188,42 @@ mod tests {
         );
     }
 
+    /// Grafana queries filter on these texts, so renaming a Rust variant must not change them.
+    #[test]
+    fn enums_are_stored_as_stable_text() {
+        use diesel::{IntoSql, sql_types::Text};
+
+        let (_container, database_url) = start_timescaledb_test_database();
+        let mut conn = connect_with_retry(&database_url);
+        macro_rules! assert_stored_as {
+            ($($value:expr => $text:literal),* $(,)?) => {$(
+                let stored = diesel::select($value.into_sql::<Text>())
+                    .get_result::<String>(&mut conn)
+                    .expect("enum should be writable as text");
+                assert_eq!(stored, $text);
+            )*};
+        }
+
+        assert_stored_as! {
+            FieldKind::Telemetry => "telemetry",
+            FieldKind::Parameter => "parameter",
+            FieldUpdateSource::TelemetryUpdate => "telemetry_update",
+            FieldUpdateSource::FieldGetRes => "field_get_response",
+            FieldUpdateSource::ParameterSetConfirmation => "parameter_set_confirmation",
+            DataType::Float32 => "float32",
+            DataType::Int32 => "int32",
+            DataType::Int16 => "int16",
+            DataType::Int8 => "int8",
+            DataType::UInt32 => "uint32",
+            DataType::UInt16 => "uint16",
+            DataType::UInt8 => "uint8",
+            DataType::Boolean => "boolean",
+        }
+    }
+
     #[test]
     fn field_log_from_update_contains_field_metadata() {
-        use crate::nodes::{FieldDescriptor, FieldKey, FieldKind, FieldUpdate, FieldUpdateSource};
+        use crate::nodes::{FieldDescriptor, FieldKey, FieldUpdate};
         use liquidcan::payloads::{CanDataType, CanDataValue};
 
         let timestamp = Timestamp::from_second(100).unwrap();
@@ -218,9 +250,9 @@ mod tests {
         assert_eq!(log.field_value, json!(100));
         assert_eq!(log.node_name, "ECU");
         assert_eq!(log.mapped_name.as_deref(), Some("valve_opening"));
-        assert_eq!(log.field_kind, "parameter");
-        assert_eq!(log.data_type, "uint8");
-        assert_eq!(log.source, "parameter_set_confirmation");
+        assert_eq!(log.field_kind, FieldKind::Parameter);
+        assert_eq!(log.data_type, DataType::UInt8);
+        assert_eq!(log.source, FieldUpdateSource::ParameterSetConfirmation);
     }
 
     fn start_timescaledb_test_database() -> (testcontainers::Container<GenericImage>, String) {
