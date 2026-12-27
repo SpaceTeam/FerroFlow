@@ -40,7 +40,7 @@ This setup uses host networking and defaults to `vcan0`; create the host CAN/vCA
 
 ## Integration tests: SocketCAN / vcan
 
-Some integration tests talk to the ECUemulator over SocketCAN. For that you use a virtual CAN interface.
+The end-to-end tests (`tests/end_to_end.rs`) run the `ferro_flow` binary against ECUemulators, a webserver played by the test, and a TimescaleDB. They need Docker and a virtual CAN interface.
 
 ### Test helper: `ferroflow-vcan`
 

@@ -69,10 +69,8 @@ fn ensure_cap_net_admin_ambient() -> anyhow::Result<()> {
 fn up(iface: &str) -> anyhow::Result<()> {
     ensure_cap_net_admin_ambient()?;
 
-    // Try to load the vcan module; ignore errors (often needs extra privileges).
-    let _ = Command::new("modprobe").arg("vcan").status();
-
     if !iface_exists(iface) {
+        // The kernel loads the vcan module by itself if necessary.
         let st = cmd_status(["link", "add", "dev", iface, "type", "vcan"])?;
         if !st.success() {
             anyhow::bail!("failed to create vcan interface '{iface}'");
