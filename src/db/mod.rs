@@ -5,7 +5,7 @@ use diesel::prelude::*;
 use std::{
     sync::mpsc::{self, RecvTimeoutError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub use self::models::FieldLog;
@@ -18,6 +18,11 @@ use crate::{
 mod models;
 mod schema;
 mod timescale_schema;
+
+/// A batch is flushed once it has this many rows.
+const MAX_BATCH_SIZE: usize = 1000;
+/// How long a row waits for its batch to fill up, at most.
+const MAX_FLUSH_DELAY: Duration = Duration::from_millis(100);
 
 pub fn spawn_logging_worker<'a>(
     database_url: String,
@@ -34,50 +39,47 @@ pub fn spawn_logging_worker<'a>(
     scope.spawn(move || {
         // Write to the db in batches for better performance
         let mut batch: Vec<FieldLog> = Vec::new();
-        let batch_size_limit = 100;
-        let flush_timeout = Duration::from_millis(100);
+        // The latest time at which the current batch should be flushd.
+        let mut flush_at: Option<Instant> = None;
 
         loop {
-            match rx.recv_timeout(flush_timeout) {
+            let event = match flush_at {
+                Some(flush_at) => {
+                    rx.recv_timeout(flush_at.duration_since(Instant::now()))
+                }
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+
+            let shutdown = match event {
                 Ok(Event::FieldUpdated(update)) => {
                     batch.push(FieldLog::from(update.as_ref()));
-                    if batch.len() < batch_size_limit {
-                        continue;
-                    }
-                    if let Err(error) = flush_batch(&mut conn, &mut batch) {
-                        eprintln!("Database logging worker error: {error:#}");
-                    }
+                    flush_at.get_or_insert_with(|| Instant::now() + MAX_FLUSH_DELAY);
+                    false
                 }
-                Ok(Event::Shutdown) => {
-                    if !batch.is_empty()
-                        && let Err(error) = flush_batch(&mut conn, &mut batch)
-                    {
-                        eprintln!("Database logging worker error: {error:#}");
-                    }
-                    println!("Worker shutting down gracefully.");
-                    break;
+                Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => true,
+                // Ignore other events
+                Ok(_) | Err(RecvTimeoutError::Timeout) => false,
+            };
+
+            let flush_due = flush_at.is_some_and(|flush_at| Instant::now() >= flush_at);
+            // Rows are added one at a time, so this is true once per batch. After a failed flush the
+            // batch is larger and waits for the next deadline instead of retrying on every event.
+            let batch_full = batch.len() == MAX_BATCH_SIZE;
+            if !batch.is_empty() && (shutdown || flush_due || batch_full) {
+                if let Err(error) = flush_batch(&mut conn, &mut batch) {
+                    eprintln!("Database logging worker error: {error:#}");
                 }
-                Ok(_) => {
-                    // Ignore other events
+                if batch.is_empty() {
+                    flush_at = None;
+                } else {
+                    // We failed to flush, retry later
+                    flush_at = Some(Instant::now() + MAX_FLUSH_DELAY);
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    if let Err(error) = flush_batch(&mut conn, &mut batch) {
-                        eprintln!("Database logging worker error: {error:#}");
-                    }
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    if let Err(error) = flush_batch(&mut conn, &mut batch) {
-                        eprintln!("Database logging worker error: {error:#}");
-                    }
-                    println!("Worker shutting down gracefully.");
-                    break;
-                }
+            }
+
+            if shutdown {
+                println!("Worker shutting down gracefully.");
+                break;
             }
         }
     });

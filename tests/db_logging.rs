@@ -33,32 +33,67 @@ fn logging_worker_persists_events_to_timescaledb() {
         db::spawn_logging_worker(database_url.clone(), &event_dispatcher, scope)
             .expect("logging worker should start");
 
-        event_dispatcher.dispatch(events::Event::FieldUpdated(Arc::new(FieldUpdate {
-            field: FieldDescriptor {
-                key: FieldKey {
-                    node_id: 3,
-                    field_id: 99,
-                },
-                node_name: "ECU".into(),
-                raw_field_name: "tank_pressure".into(),
-                mapped_name: None,
-                kind: FieldKind::Telemetry,
-                data_type: CanDataType::Float32,
-            },
-            timestamp: Timestamp::now(),
-            value: CanDataValue::Float32(17.4),
-            source: FieldUpdateSource::TelemetryUpdate,
-        })));
+        event_dispatcher.dispatch(field_update());
 
         event_dispatcher.dispatch(events::Event::Shutdown);
     });
 
     let mut conn = connect_with_retry(&database_url);
-    let row_count = diesel::sql_query("SELECT COUNT(*) AS count FROM field_logs")
-        .get_result::<CountRow>(&mut conn)
-        .expect("row count query should succeed");
+    assert_eq!(count_rows(&mut conn), 1);
+}
 
-    assert_eq!(row_count.count, 1);
+#[test]
+fn logging_worker_flushes_during_steady_traffic() {
+    let (_container, database_url) = start_timescaledb_test_database();
+    let event_dispatcher = events::EventDispatcher::new();
+    let mut conn = connect_with_retry(&database_url);
+
+    let rows_before_shutdown = std::thread::scope(|scope| {
+        db::spawn_logging_worker(database_url.clone(), &event_dispatcher, scope)
+            .expect("logging worker should start");
+
+        // Events arrive faster than the flush delay, but too few to fill a batch.
+        for _ in 0..50 {
+            event_dispatcher.dispatch(field_update());
+            thread::sleep(Duration::from_millis(20));
+        }
+        let rows = count_rows(&mut conn);
+
+        event_dispatcher.dispatch(events::Event::Shutdown);
+        rows
+    });
+
+    assert!(
+        rows_before_shutdown > 0,
+        "rows should be written while events keep arriving"
+    );
+    assert_eq!(count_rows(&mut conn), 50);
+}
+
+fn field_update() -> events::Event {
+    events::Event::FieldUpdated(Arc::new(FieldUpdate {
+        field: FieldDescriptor {
+            key: FieldKey {
+                node_id: 3,
+                field_id: 99,
+            },
+            node_name: "ECU".into(),
+            raw_field_name: "tank_pressure".into(),
+            mapped_name: None,
+            kind: FieldKind::Telemetry,
+            data_type: CanDataType::Float32,
+        },
+        timestamp: Timestamp::now(),
+        value: CanDataValue::Float32(17.4),
+        source: FieldUpdateSource::TelemetryUpdate,
+    }))
+}
+
+fn count_rows(conn: &mut PgConnection) -> i64 {
+    diesel::sql_query("SELECT COUNT(*) AS count FROM field_logs")
+        .get_result::<CountRow>(conn)
+        .expect("row count query should succeed")
+        .count
 }
 
 fn start_timescaledb_test_database() -> (testcontainers::Container<GenericImage>, String) {
