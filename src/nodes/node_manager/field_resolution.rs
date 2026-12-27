@@ -130,3 +130,84 @@ impl NodeManager<'_> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+
+    use super::super::test_helpers::*;
+    use super::*;
+    use crate::events::EventDispatcher;
+
+    use crate::nodes::mapping::Mapping;
+    use crate::nodes::{FieldKey, FieldSelector};
+
+    #[test]
+    fn resolves_registered_fields_by_key_raw_name_and_mapped_name() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        insert_test_node(&manager);
+
+        let expected = FieldKey {
+            node_id: 5,
+            field_id: 10,
+        };
+        assert_eq!(
+            manager
+                .resolve_field_key(&FieldSelector::from(expected))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            manager
+                .resolve_field_key(&field_selector("ECU:pressure_adc"))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            manager
+                .resolve_field_key(&field_selector("tank_pressure"))
+                .unwrap(),
+            expected
+        );
+
+        assert!(
+            manager
+                .resolve_field_key(&FieldSelector::from(FieldKey {
+                    node_id: 5,
+                    field_id: 99,
+                }))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn mapped_name_with_wrong_type_is_rejected() {
+        let dispatcher = EventDispatcher::new();
+        let mapping = Mapping::parse_mapping(
+            r##"
+[[mapping.ECU]]
+name = "valve_opening"
+type = "telemetry"
+raw_field = "valve_raw"
+"##,
+        )
+        .expect("mapping should parse");
+        let manager = NodeManager::new(&dispatcher, mapping);
+        // Registers valve_raw as a parameter.
+        insert_test_node(&manager);
+
+        let error = manager
+            .resolve_field_key(&field_selector("valve_opening"))
+            .expect_err("a mapping with the wrong type should not resolve");
+        assert!(
+            format!("{error:#}")
+                .contains("declared as Telemetry but ECU:valve_raw is registered as Parameter"),
+            "{error:#}"
+        );
+
+        // The mismatched mapping doesn't apply to the field anywhere else either.
+        let fields = &manager.nodes_snapshot()[0].fields;
+        let valve = fields.iter().find(|field| field.id == 20).unwrap();
+        assert_eq!(valve.mapped_name, None);
+    }
+}
