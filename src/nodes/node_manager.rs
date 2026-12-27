@@ -375,8 +375,8 @@ impl<'a> NodeManager<'a> {
 
     /// Handles a node's answer to a `ParameterSetReq`.
     ///
-    /// On success, the confirmed value becomes the parameter's cached value. A rejected write does
-    /// not touch the cache and is reported as a failure.
+    /// On success, the confirmed value becomes the parameter's cached value. Otherwise,
+    /// an error is reported.
     pub fn handle_parameter_set_confirmation(
         &self,
         can_msg_id: CanMessageId,
@@ -395,8 +395,8 @@ impl<'a> NodeManager<'a> {
 
         let parameter_id = confirmation.parameter_id;
         match confirmation.status {
-            // With NodeToNodeModification, another node changed the parameter; the value is
-            // still the parameter's current value.
+            // Cache the confirmed value, whether we requested it (ParameterSetStatus::Success),
+            // or another node caused the change (ParameterSetStatus::NodeToNodeModification).
             ParameterSetStatus::Success | ParameterSetStatus::NodeToNodeModification => {}
             ParameterSetStatus::InvalidParameterID | ParameterSetStatus::ParameterLocked => {
                 return Err(self.report_node_error(
