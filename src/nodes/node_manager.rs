@@ -159,6 +159,10 @@ impl<'a> NodeManager<'a> {
 
         let node = CanNode::new(registration_info);
 
+        // Replaces an earlier registration of this node, finished or not. The node may have
+        // changed since, so its new messages must not be decoded with the old definitions.
+        self.forget_registration(node_id);
+
         if node.node_registration_complete() {
             self.complete_node_registration(node_id, node);
         } else {
@@ -575,16 +579,19 @@ impl<'a> NodeManager<'a> {
     /// Rejects a node's registration: forgets any (partial) registration of it and reports
     /// `message`.
     fn reject_node(&self, node_id: u8, message: String) -> anyhow::Error {
+        self.forget_registration(node_id);
+        self.report_node_error(node_id, None, message)
+    }
+
+    /// Removes a node's registration, finished or not.
+    fn forget_registration(&self, node_id: u8) {
         if let Ok(mut registering_nodes) = self.registering_nodes.lock() {
             registering_nodes.remove(&node_id);
         }
-        // The node announced a new identity, so an older registration of it is gone. Keeping it
-        // would decode the node's new messages with its old field definitions.
         if self.can_nodes.remove(&node_id).is_some() {
             self.event_dispatcher
                 .dispatch(events::Event::NodeListUpdated);
         }
-        self.report_node_error(node_id, None, message)
     }
 
     fn is_registered_or_registering(&self, node_id: u8) -> Result<bool> {
@@ -1120,6 +1127,22 @@ raw_field = "valve_raw"
         assert!(node.telemetry_fields.is_empty());
         assert!(node.parameter_fields.is_empty());
         assert!(node.values.is_empty());
+    }
+
+    #[test]
+    fn announcement_invalidates_the_old_registration_immediately() {
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        insert_test_node(&manager);
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::NodeListUpdated], "test-listener");
+
+        // The node still has to send the definition of its telemetry field.
+        announce_node(&manager, 5, "ECU", 1, 0).unwrap();
+
+        assert!(manager.get_nodes().get(&5).is_none());
+        assert!(manager.get_raw_value("ECU:pressure_adc").is_none());
+        assert!(matches!(rx.try_recv(), Ok(Event::NodeListUpdated)));
     }
 
     #[test]

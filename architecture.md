@@ -59,6 +59,8 @@ telemetry and telemetry_delta contain only fields registered as telemetry.
 # Node liveness
 FerroFlow sends heartbeat requests to every registered node, backing off exponentially while they go unanswered (see `heartbeat` in `config.example.yml`). After `max_unanswered` unanswered requests the node is removed; the webserver gets a `nodes` update and an `error` message. A node that comes back simply registers again. If FerroFlow receives a message from a node it doesn't know (for example one that was removed while it was still running, or whose announcement was missed), it sends that node a `NodeInfoReq` so it registers again, at most once every 5 seconds per node.
 
+An announcement immediately invalidates the node's previous registration, because the node may have been reflashed and its messages must not be decoded with outdated definitions. The node is available again once all its definitions have arrived.
+
 A node that announces a name already used by a node with a different ID is rejected and reported. Since the rejected node keeps sending, it is asked to register again like any unknown node (every 5 seconds), so the error is reported again until the conflict is fixed, and the node registers once the name is free.
 
 Two boards flashed with the same image usually share a node ID as well, and FerroFlow then sees them as one node. If a node sends the same heartbeat answer twice, FerroFlow reports that two boards may be using that node ID (at most every 10 seconds). This doesn't catch every case: identical answers sent at exactly the same time merge into one frame on the bus. Reliable detection would need a unique hardware ID in LiquidCAN's node info announcement.
