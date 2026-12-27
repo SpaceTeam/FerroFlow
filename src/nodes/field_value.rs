@@ -51,8 +51,16 @@ pub enum FieldUpdateSource {
     /// A node's answer to a field get request.
     #[diesel(rename = "field_get_response")]
     FieldGetRes,
-    /// A node's confirmation of a parameter write.
+    /// A node's report that one of its parameters changed.
     ParameterSetConfirmation,
+}
+
+/// Who changed a parameter, according to the node's confirmation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangedBy {
+    FerroFlow,
+    Node,
 }
 
 /// A new value of a registered field, as it was stored in the cache.
@@ -62,6 +70,8 @@ pub struct FieldUpdate {
     pub timestamp: Timestamp,
     pub value: CanDataValue,
     pub source: FieldUpdateSource,
+    /// Only set for parameter set confirmations.
+    pub changed_by: Option<ChangedBy>,
 }
 
 /// Converts a decoded value to JSON for the database and the socket.

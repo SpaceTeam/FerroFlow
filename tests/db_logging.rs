@@ -80,6 +80,7 @@ fn field_update() -> events::Event {
         timestamp: Timestamp::now(),
         value: CanDataValue::Float32(17.4),
         source: FieldUpdateSource::TelemetryUpdate,
+        changed_by: None,
     }))
 }
 

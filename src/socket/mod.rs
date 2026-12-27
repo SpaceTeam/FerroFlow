@@ -21,8 +21,8 @@ use crate::{
     config::WebserverSocketConfig,
     events::{self, Event, EventKind},
     nodes::{
-        FieldKey, FieldKind, FieldSelector, FieldUpdate, FieldUpdateSource, FieldValueSnapshot,
-        NodeManager, NodeValuesSnapshot,
+        ChangedBy, FieldKey, FieldKind, FieldSelector, FieldUpdate, FieldUpdateSource,
+        FieldValueSnapshot, NodeManager, NodeValuesSnapshot,
     },
 };
 
@@ -267,10 +267,13 @@ fn handle_event(
                 FieldUpdateSource::ParameterSetConfirmation => send_message(
                     stream,
                     "parameter_set_confirmation",
-                    FieldValueContent::from_field(
-                        node_id,
-                        field_value_snapshot(node_manager, &update),
-                    ),
+                    ParameterSetConfirmationContent {
+                        parameter: FieldValueContent::from_field(
+                            node_id,
+                            field_value_snapshot(node_manager, &update),
+                        ),
+                        changed_by: update.changed_by,
+                    },
                 ),
                 FieldUpdateSource::TelemetryUpdate => {
                     state.deltas.push(update, Instant::now());
@@ -703,6 +706,13 @@ impl FieldValueContent {
     }
 }
 
+#[derive(Serialize)]
+struct ParameterSetConfirmationContent {
+    #[serde(flatten)]
+    parameter: FieldValueContent,
+    changed_by: Option<ChangedBy>,
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1085,27 +1095,41 @@ mod tests {
         let dispatcher = EventDispatcher::new();
         let manager = NodeManager::new(&dispatcher, test_mapping());
         register_test_node(&manager);
+        let (tx, rx) = mpsc::channel();
+        dispatcher.subscribe(tx, vec![EventKind::FieldUpdated], "test-listener");
 
-        handle_event(
-            &mut server,
-            &manager,
-            field_update(
+        for (status, changed_by) in [
+            (payloads::ParameterSetStatus::Success, "ferroflow"),
+            (payloads::ParameterSetStatus::NodeToNodeModification, "node"),
+        ] {
+            manager
+                .handle_can_message_from_node(
+                    CanMessageId::new().with_sender_id(5),
+                    CanMessage::ParameterSetConfirmation {
+                        payload: payloads::ParameterSetConfirmationPayload {
+                            parameter_id: 20,
+                            status,
+                            value: payloads::CanDataValue::UInt8(100),
+                        },
+                    },
+                )
+                .expect("confirmation should be handled");
+            handle_event(
+                &mut server,
                 &manager,
-                20,
-                Timestamp::from_second(50).unwrap(),
-                payloads::CanDataValue::UInt8(100),
-                FieldUpdateSource::ParameterSetConfirmation,
-            ),
-            &mut ConnectionState::new(),
-        )
-        .expect("confirmation should be sent");
+                rx.recv_timeout(Duration::from_millis(200)).unwrap(),
+                &mut ConnectionState::new(),
+            )
+            .expect("confirmation should be sent");
 
-        let message = read_json_message(&mut client);
-        assert_eq!(message["type"], "parameter_set_confirmation");
-        assert_eq!(message["content"]["name"], "valve_opening");
-        assert_eq!(message["content"]["raw_name"], "ECU:valve_raw");
-        assert_eq!(message["content"]["raw"], 100);
-        assert_eq!(message["content"]["value"], 60.0);
+            let message = read_json_message(&mut client);
+            assert_eq!(message["type"], "parameter_set_confirmation");
+            assert_eq!(message["content"]["name"], "valve_opening");
+            assert_eq!(message["content"]["raw_name"], "ECU:valve_raw");
+            assert_eq!(message["content"]["raw"], 100);
+            assert_eq!(message["content"]["value"], 60.0);
+            assert_eq!(message["content"]["changed_by"], changed_by);
+        }
     }
 
     #[test]
@@ -1465,6 +1489,7 @@ mod tests {
             timestamp,
             value,
             source,
+            changed_by: None,
         }))
     }
 

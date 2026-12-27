@@ -239,7 +239,10 @@ The naming rules for unmapped fields are the same as for `telemetry`.
 
 ### ParameterSetConfirmation
 
-Sent when a node confirms a parameter write, whether requested with `set_parameter` or by FerroFlow itself (e.g. by a sequence). Also sent when a node reports that another node changed one of its parameters. The content is the parameter's new value, in the same format as `field_get_response`.
+Sent when a node confirms a parameter write, whether requested with `set_parameter` or by FerroFlow itself (e.g. by a sequence). Also sent when a node reports that another node changed one of its parameters. The content is the parameter's new value, in the same format as `field_get_response`, plus `changed_by`:
+
+- `"ferroflow"`: FerroFlow wrote the parameter, because of a `set_parameter` command or a sequence.
+- `"node"`: another node, or the node itself, changed the parameter.
 
 ```json
 {
@@ -253,7 +256,8 @@ Sent when a node confirms a parameter write, whether requested with `set_paramet
         "raw": 100,
         "value": 60.0,
         "unit": "%",
-        "logical": null
+        "logical": null,
+        "changed_by": "ferroflow"
     }
 }
 ```

@@ -159,6 +159,7 @@ fn webserver_can_change_parameters_unless_they_are_locked() {
     });
     assert_eq!(confirmation["raw"], 50);
     assert_eq!(confirmation["value"], 35.0);
+    assert_eq!(confirmation["changed_by"], "ferroflow");
     // Ask the ECU itself, so the test doesn't rely on what FerroFlow remembers.
     request_field(&mut connection, "main_valve");
     wait_for_field_response(&mut connection, "ECU:valve_raw", &json!(50));

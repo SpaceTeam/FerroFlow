@@ -7,7 +7,7 @@ pub mod mapping;
 mod node_manager;
 
 pub use field_value::{
-    FieldDescriptor, FieldKey, FieldKind, FieldSelector, FieldUpdate, FieldUpdateSource,
+    ChangedBy, FieldDescriptor, FieldKey, FieldKind, FieldSelector, FieldUpdate, FieldUpdateSource,
     can_data_value_to_json,
 };
 pub use heartbeat::spawn_heartbeat_thread;

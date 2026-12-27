@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn field_log_from_update_contains_field_metadata() {
-        use crate::nodes::{FieldDescriptor, FieldKey, FieldUpdate};
+        use crate::nodes::{ChangedBy, FieldDescriptor, FieldKey, FieldUpdate};
         use liquidcan::payloads::{CanDataType, CanDataValue};
 
         let timestamp = Timestamp::from_second(100).unwrap();
@@ -242,6 +242,7 @@ mod tests {
             timestamp,
             value: CanDataValue::UInt8(100),
             source: FieldUpdateSource::ParameterSetConfirmation,
+            changed_by: Some(ChangedBy::Node),
         });
 
         assert_eq!(log.timestamp, timestamp);

@@ -15,7 +15,7 @@ use liquidcan::{
 
 use crate::events;
 use crate::nodes::can_node::{CanNode, FieldInfo};
-use crate::nodes::{FieldUpdate, FieldUpdateSource};
+use crate::nodes::{ChangedBy, FieldKey, FieldUpdate, FieldUpdateSource};
 
 use super::NodeManager;
 
@@ -74,12 +74,15 @@ impl NodeManager<'_> {
                 )
             })?;
             self.apply_field_sample(
-                node_id,
                 &node,
-                id,
+                FieldKey {
+                    node_id,
+                    field_id: id,
+                },
                 timestamp,
                 value,
                 FieldUpdateSource::TelemetryUpdate,
+                None,
             )?;
         }
 
@@ -116,12 +119,12 @@ impl NodeManager<'_> {
         }
 
         self.apply_field_sample(
-            node_id,
             &node,
-            field_id,
+            FieldKey { node_id, field_id },
             timestamp,
             res.value,
             FieldUpdateSource::FieldGetRes,
+            None,
         )
     }
 
@@ -146,10 +149,11 @@ impl NodeManager<'_> {
         })?;
 
         let parameter_id = confirmation.parameter_id;
-        match confirmation.status {
-            // Cache the confirmed value, whether we requested it (ParameterSetStatus::Success),
-            // or another node caused the change (ParameterSetStatus::NodeToNodeModification).
-            ParameterSetStatus::Success | ParameterSetStatus::NodeToNodeModification => {}
+        // Cache the confirmed value, whether we requested it (ParameterSetStatus::Success),
+        // or another node caused the change (ParameterSetStatus::NodeToNodeModification).
+        let changed_by = match confirmation.status {
+            ParameterSetStatus::Success => ChangedBy::FerroFlow,
+            ParameterSetStatus::NodeToNodeModification => ChangedBy::Node,
             ParameterSetStatus::InvalidParameterID | ParameterSetStatus::ParameterLocked => {
                 return Err(self.report_node_error(
                     node_id,
@@ -161,7 +165,7 @@ impl NodeManager<'_> {
                     ),
                 ));
             }
-        }
+        };
 
         ensure!(
             node.parameter_fields.contains_key(&parameter_id),
@@ -171,12 +175,15 @@ impl NodeManager<'_> {
         );
 
         self.apply_field_sample(
-            node_id,
             &node,
-            parameter_id,
+            FieldKey {
+                node_id,
+                field_id: parameter_id,
+            },
             timestamp,
             confirmation.value,
             FieldUpdateSource::ParameterSetConfirmation,
+            Some(changed_by),
         )
     }
 
@@ -187,12 +194,12 @@ impl NodeManager<'_> {
     /// field's registered data type, so the cache never holds `CanDataValue::Raw`.
     fn apply_field_sample(
         &self,
-        node_id: u8,
         node: &CanNode,
-        field_id: u8,
+        FieldKey { node_id, field_id }: FieldKey,
         timestamp: Timestamp,
         value: CanDataValue,
         source: FieldUpdateSource,
+        changed_by: Option<ChangedBy>,
     ) -> Result<()> {
         let field = self
             .descriptor_from_node(node_id, node, field_id)
@@ -221,6 +228,7 @@ impl NodeManager<'_> {
                 timestamp,
                 value,
                 source,
+                changed_by,
             })));
 
         Ok(())
@@ -299,9 +307,9 @@ mod tests {
 
     #[test]
     fn parameter_set_confirmation_updates_cached_value() {
-        for status in [
-            ParameterSetStatus::Success,
-            ParameterSetStatus::NodeToNodeModification,
+        for (status, changed_by) in [
+            (ParameterSetStatus::Success, ChangedBy::FerroFlow),
+            (ParameterSetStatus::NodeToNodeModification, ChangedBy::Node),
         ] {
             let dispatcher = EventDispatcher::new();
             let (tx, rx) = mpsc::channel();
@@ -333,6 +341,7 @@ mod tests {
             match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
                 Event::FieldUpdated(update) => {
                     assert_eq!(update.source, FieldUpdateSource::ParameterSetConfirmation);
+                    assert_eq!(update.changed_by, Some(changed_by));
                     assert_eq!(
                         update.field.key,
                         FieldKey {
