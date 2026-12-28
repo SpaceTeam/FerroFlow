@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use jiff::Timestamp;
 use liquidcan::{CanMessage, CanMessageId, payloads::HeartbeatPayload};
 
@@ -72,6 +72,21 @@ pub fn handle_heartbeat_res(
             node_id
         )
     })?;
+
+    // Only accept heartbeat answers that belong to an earlier request.
+    let latest_sent = *node
+        .latest_heartbeat_sent
+        .read()
+        .map_err(|error| anyhow!("RwLock was poisoned: {}", error))?;
+    let answers_a_request = latest_sent.is_some_and(|(_, latest_request)| {
+        payload.counter > 0 && payload.counter - 1 <= latest_request
+    });
+    ensure!(
+        answers_a_request,
+        "node {node_id} ({}) sent a heartbeat answer ({}) that doesn't belong to any request",
+        node.registration_info.device_name,
+        payload.counter
+    );
 
     let mut latest_heartbeat = node
         .latest_heartbeat_received
@@ -206,9 +221,8 @@ fn unanswered_heartbeat_count(
         return 0;
     };
 
-    // Nodes respond to heartbeat requests with the counter incremented by 1. Saturating
-    // arithmetic keeps an unexpected counter in a response (0, or ahead of the last request)
-    // from overflowing.
+    // Nodes respond to heartbeat requests with the counter incremented by 1. The subtraction
+    // saturates because a request may be sent and answered between reading the two counters.
     let answered_up_to = latest_received.map_or(0, |(_, received_counter)| received_counter);
     sent_counter
         .saturating_add(1)
@@ -300,7 +314,7 @@ mod tests {
         assert_eq!(unanswered_heartbeat_count(Some((at, 0)), None), 1);
         assert_eq!(unanswered_heartbeat_count(Some((at, 4)), Some((at, 5))), 0);
         assert_eq!(unanswered_heartbeat_count(Some((at, 4)), Some((at, 3))), 2);
-        // A node answering with 0 or with a counter ahead of the last request must not overflow.
+        // Counters that don't fit together must not overflow.
         assert_eq!(unanswered_heartbeat_count(Some((at, 4)), Some((at, 0))), 5);
         assert_eq!(unanswered_heartbeat_count(Some((at, 4)), Some((at, 9))), 0);
     }
@@ -313,8 +327,12 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         dispatcher.subscribe(tx, vec![events::EventKind::NodeError], "test-listener");
         let message_id = CanMessageId::new().with_sender_id(5);
+        let config = test_heartbeat_config();
 
+        dispatch_heartbeat_requests(&manager, &dispatcher, &config).unwrap();
         handle_heartbeat_res(&manager, message_id, HeartbeatPayload { counter: 1 }).unwrap();
+        make_latest_heartbeat_sent_old(&manager, 5, 1);
+        dispatch_heartbeat_requests(&manager, &dispatcher, &config).unwrap();
         handle_heartbeat_res(&manager, message_id, HeartbeatPayload { counter: 2 })
             .expect("a new answer is not a duplicate");
         let error = handle_heartbeat_res(&manager, message_id, HeartbeatPayload { counter: 2 })
@@ -429,6 +447,27 @@ mod tests {
             }) => assert!(message.contains("unanswered"), "{message}"),
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn node_with_impossible_heartbeat_answers_is_removed() {
+        let dispatcher = events::EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, Mapping::default());
+        register_test_node(&manager, 5);
+        let config = test_heartbeat_config();
+        let message_id = CanMessageId::new().with_sender_id(5);
+
+        for _ in 0..config.max_unanswered {
+            dispatch_heartbeat_requests(&manager, &dispatcher, &config).unwrap();
+            for counter in [0, 100, u32::MAX] {
+                handle_heartbeat_res(&manager, message_id, HeartbeatPayload { counter })
+                    .expect_err("the answer doesn't belong to any request");
+            }
+            make_latest_heartbeat_sent_old(&manager, 5, 60);
+        }
+        dispatch_heartbeat_requests(&manager, &dispatcher, &config).unwrap();
+
+        assert!(manager.get_nodes().get(&5).is_none());
     }
 
     #[test]
