@@ -250,7 +250,12 @@ fn handle_event(
     state: &mut ConnectionState,
 ) -> Result<()> {
     match event {
-        Event::NodeListUpdated => send_nodes_message(stream, node_manager),
+        Event::NodeListUpdated => {
+            // Send outstanding telemetry deltas first, so the client does not later receive telemetry
+            // for nodes that have been removed or modified.
+            send_telemetry_delta(stream, node_manager, state)?;
+            send_nodes_message(stream, node_manager)
+        }
         Event::FieldUpdated(update) => {
             let node_id = update.field.key.node_id;
             // Messages are built from the sample carried by the event rather than from the cache,
@@ -1090,6 +1095,46 @@ mod tests {
     }
 
     #[test]
+    fn pending_telemetry_is_sent_before_a_changed_node_list() {
+        let (mut client, mut server) = tcp_pair();
+        let dispatcher = EventDispatcher::new();
+        let manager = NodeManager::new(&dispatcher, test_mapping());
+        register_test_node(&manager);
+        let mut state = ConnectionState::new();
+
+        let update = field_update(
+            &manager,
+            10,
+            Timestamp::from_second(50).unwrap(),
+            payloads::CanDataValue::UInt16(198),
+            FieldUpdateSource::TelemetryUpdate,
+        );
+        handle_event(&mut server, &manager, update, &mut state).unwrap();
+        // The node announces itself again, which removes its old registration.
+        manager
+            .handle_node_info_announcement(
+                CanMessageId::new().with_sender_id(5),
+                payloads::NodeInfoResPayload {
+                    tel_count: 1,
+                    par_count: 0,
+                    firmware_hash: 0,
+                    liquid_hash: 0,
+                    device_name: "ECU".try_into().unwrap(),
+                },
+            )
+            .unwrap();
+        handle_event(&mut server, &manager, Event::NodeListUpdated, &mut state).unwrap();
+
+        let message = read_json_message(&mut client);
+        assert_eq!(message["type"], "telemetry_delta");
+        assert_eq!(message["content"]["nodes"][0]["telemetry"][0]["raw"], 198);
+        let message = read_json_message(&mut client);
+        assert_eq!(message["type"], "nodes");
+        assert_eq!(message["content"]["nodes"], json!([]));
+        assert!(state.deltas.take().is_empty(), "nothing is sent twice");
+    }
+
+    #[test]
     fn parameter_set_confirmation_is_sent_to_the_webserver() {
         let (mut client, mut server) = tcp_pair();
         let dispatcher = EventDispatcher::new();
@@ -1502,12 +1547,15 @@ mod tests {
     }
 
     fn read_json_message(stream: &mut TcpStream) -> serde_json::Value {
-        let mut buffer = Vec::new();
-        let len = read_message(stream, &mut buffer)
-            .expect("read should succeed")
+        let mut length = [0; LENGTH_PREFIX_LEN];
+        stream
+            .read_exact(&mut length)
+            .expect("a message should have arrived");
+        let mut body = vec![0; u32::from_be_bytes(length) as usize];
+        stream
+            .read_exact(&mut body)
             .expect("message should be complete");
-        serde_json::from_slice(&buffer[LENGTH_PREFIX_LEN..LENGTH_PREFIX_LEN + len])
-            .expect("body should be JSON")
+        serde_json::from_slice(&body).expect("body should be JSON")
     }
 
     fn test_mapping() -> Mapping {
