@@ -33,7 +33,7 @@ A `telemetry` message replaces the client's telemetry state, whatever its sequen
 Fields can be referenced by either their mapped name or their raw name.
 Mapped names are unique across all nodes, while raw field names are only unique within a node.
 Raw names are therefore qualified with the node name: `<node_name>:<field_name>`, for example `ECU:pressure_adc`.
-Neither node names nor field names may contain a `:`.
+Neither node names nor field names may be empty or contain a `:`.
 
 Commands that target a field use a field reference with two properties:
 

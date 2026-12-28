@@ -43,6 +43,11 @@ impl NodeManager<'_> {
         let node_id = can_msg_id.sender_id();
         let device_name: String = node_info_res.device_name.into();
 
+        if device_name.trim().is_empty() {
+            let message = format!("rejected node {node_id}: its name is empty");
+            return Err(self.reject_node(node_id, message));
+        }
+
         if device_name.contains(':') {
             let message = format!(
                 "rejected node {node_id} named '{device_name}': node names must not contain ':'"
@@ -311,14 +316,18 @@ impl NodeManager<'_> {
     }
 
     /// Checks a field name before registering it. Raw names have the form `node:field`, so field
-    /// names must not contain `:` and must be unique within the node, across telemetry and
-    /// parameters. Registering the same field again (same ID and kind) is allowed.
+    /// names must not be empty or contain `:` and must be unique within the node, across telemetry
+    /// and parameters. Registering the same field again (same ID and kind) is allowed.
     fn invalid_field_name(
         node: &CanNode,
         field_id: u8,
         name: &str,
         is_telemetry: bool,
     ) -> Option<String> {
+        if name.trim().is_empty() {
+            return Some("the field name is empty".to_owned());
+        }
+
         if name.contains(':') {
             return Some(format!("field name '{name}' contains ':'"));
         }
@@ -361,29 +370,35 @@ mod tests {
     use crate::nodes::mapping::Mapping;
 
     #[test]
-    fn registration_rejects_node_names_with_colons() {
-        let dispatcher = EventDispatcher::new();
-        let (tx, rx) = mpsc::channel();
-        dispatcher.subscribe(tx, vec![EventKind::NodeError], "test-listener");
-        let manager = NodeManager::new(&dispatcher, Mapping::default());
+    fn registration_rejects_empty_node_names_and_colons() {
+        for (name, expected) in [
+            ("EC:U", "must not contain ':'"),
+            ("", "name is empty"),
+            (" ", "name is empty"),
+        ] {
+            let dispatcher = EventDispatcher::new();
+            let (tx, rx) = mpsc::channel();
+            dispatcher.subscribe(tx, vec![EventKind::NodeError], "test-listener");
+            let manager = NodeManager::new(&dispatcher, Mapping::default());
 
-        let error = announce_node(&manager, 5, "EC:U", 1, 0)
-            .expect_err("node names with ':' should be rejected");
-        assert!(format!("{error:#}").contains("must not contain ':'"));
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_millis(200)).unwrap(),
-            Event::NodeError {
-                node_id: 5,
-                field_id: None,
-                ..
-            }
-        ));
+            let error =
+                announce_node(&manager, 5, name, 1, 0).expect_err("the node should be rejected");
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(200)).unwrap(),
+                Event::NodeError {
+                    node_id: 5,
+                    field_id: None,
+                    ..
+                }
+            ));
 
-        assert!(
-            register_field(&manager, 5, 10, "pressure", true).is_err(),
-            "the rejected node must not be registering"
-        );
-        assert!(manager.get_nodes().is_empty());
+            assert!(
+                register_field(&manager, 5, 10, "pressure", true).is_err(),
+                "the rejected node must not be registering"
+            );
+            assert!(manager.get_nodes().is_empty());
+        }
     }
 
     #[test]
@@ -614,8 +629,10 @@ mod tests {
     }
 
     #[test]
-    fn registration_rejects_field_names_with_colons_or_duplicates() {
+    fn registration_rejects_invalid_or_duplicate_field_names() {
         for (name, is_telemetry, expected) in [
+            ("", false, "name is empty"),
+            (" ", true, "name is empty"),
             ("a:b", false, "contains ':'"),
             // A parameter with the same name as a telemetry field.
             ("valve", false, "already used by field 10"),

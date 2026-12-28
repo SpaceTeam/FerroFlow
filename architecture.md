@@ -10,7 +10,7 @@
    - Sockets: Telemetry values are accumulated and sent in one `telemetry_delta` at most every 50 ms, keeping only the latest value per field
 6. The Cache is updated before events are emitted. Field-Update events carry the sample that caused them. Consumers mustn't re-read from the cache after receiving an event.
 7. Every registered field can be addressed by its raw identity (node_name:field_name) or its mapped name (field_name), if it exists. Both are unique across all nodes.
-8. Node and field names must not contain `:`, node names must be unique across nodes, and field names must be unique within a node, across telemetry and parameters. Registration rejects nodes that break these rules. A mapping's `type` must match the kind the node registered.
+8. Node and field names must not be empty or contain `:`, node names must be unique across nodes, and field names must be unique within a node, across telemetry and parameters. Registration rejects nodes that break these rules. A mapping's `type` must match the kind the node registered.
 
 # Glossary:
 ## Field Identity
@@ -25,7 +25,7 @@ The raw human-facing identity is:
 ```text
 RawName = "<node_name>:<field_name>"
 ```
-neither the node_name nor the field_name may contain a `:` character, as it is used as a separator in the raw name.
+neither the node_name nor the field_name may be empty or contain a `:` character, as it is used as a separator in the raw name.
 
 Optionally, the field can be addressed by it's mapped name, which is unique across all nodes:
 ```text
