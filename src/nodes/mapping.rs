@@ -1,3 +1,4 @@
+use super::field_value::FieldKind;
 use anyhow::{Context, bail, ensure};
 use liquidcan::payloads::{CanDataType, CanDataValue};
 use serde::Deserialize;
@@ -19,7 +20,7 @@ pub struct Mapping {
 pub struct MappingEntry {
     pub name: String,
     #[serde(rename = "type")]
-    pub field_type: FieldType,
+    pub field_type: FieldKind,
     pub raw_field: String,
     #[serde(default)]
     pub value: ValueParams,
@@ -77,13 +78,6 @@ fn default_unbounded_max() -> f64 {
 
 fn default_min_inclusive() -> bool {
     true
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum FieldType {
-    Telemetry,
-    Parameter,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,6 +177,10 @@ impl Mapping {
                 !node.trim().is_empty(),
                 "mapping contains an entry with an empty node name"
             );
+            ensure!(
+                !node.contains(':'),
+                "mapping node name '{node}' cannot contain colons, which separate node and field in raw names"
+            );
             for field in fields {
                 field.validate().with_context(|| {
                     format!("mapping for node {} field {} is invalid", node, field.name)
@@ -207,6 +205,10 @@ impl Mapping {
     }
 
     pub fn get_mapping_for_name(&self, name: &str) -> Option<MappingLookupResult<'_>> {
+        self.get_mapping_for_mapped_name(name)
+    }
+
+    pub fn get_mapping_for_mapped_name(&self, name: &str) -> Option<MappingLookupResult<'_>> {
         self.mapping.iter().find_map(|(node, fields)| {
             fields
                 .iter()
@@ -218,13 +220,20 @@ impl Mapping {
         })
     }
 
-    pub fn get_mapping_for_raw(&self, node: &str, field: &str) -> Option<MappingLookupResult<'_>> {
+    /// Finds the mapping for a registered field. `kind` is the field's registered kind; a mapping
+    /// declared for the other kind doesn't apply, even if the raw names match.
+    pub fn get_mapping_for_raw_field_name(
+        &self,
+        node: &str,
+        field: &str,
+        kind: FieldKind,
+    ) -> Option<MappingLookupResult<'_>> {
         self.mapping
             .get_key_value(node)
             .and_then(|(node, mapping_entries)| {
                 mapping_entries
                     .iter()
-                    .find(|mapping| mapping.raw_field == field)
+                    .find(|mapping| mapping.raw_field == field && mapping.field_type == kind)
                     .map(|mapping| MappingLookupResult {
                         node_name: node,
                         mapping_entry: mapping,
@@ -249,6 +258,12 @@ impl MappingEntry {
             !self.raw_field.trim().is_empty(),
             "mapping {} has an empty raw_field",
             self.name
+        );
+        ensure!(
+            !self.raw_field.contains(':'),
+            "mapping {} has raw_field '{}', which cannot contain colons",
+            self.name,
+            self.raw_field
         );
         ensure!(
             self.value.slope.is_finite(),
@@ -486,7 +501,6 @@ where
 mod tests {
     use std::{fs, path::PathBuf};
 
-    use chrono::Utc;
     use liquidcan::payloads::{CanDataType, CanDataValue};
     use toml::Value;
 
@@ -576,6 +590,31 @@ raw_field = ""
     }
 
     #[test]
+    fn rejects_colons_in_node_and_raw_field_names() {
+        let error = Mapping::parse_mapping(
+            r#"
+[[mapping."EC:U"]]
+name = "x"
+type = "telemetry"
+raw_field = "f"
+"#,
+        )
+        .expect_err("node names with colons should fail validation");
+        assert!(format!("{error:#}").contains("cannot contain colons"));
+
+        let error = Mapping::parse_mapping(
+            r#"
+[[mapping.ECU]]
+name = "x"
+type = "telemetry"
+raw_field = "a:b"
+"#,
+        )
+        .expect_err("raw field names with colons should fail validation");
+        assert!(format!("{error:#}").contains("cannot contain colons"));
+    }
+
+    #[test]
     fn rejects_zero_slope() {
         let error = Mapping::parse_mapping(
             r#"
@@ -598,7 +637,7 @@ value = { slope = 0.0, offset = 0.0 }
                 "ECU".to_string(),
                 vec![super::MappingEntry {
                     name: "x".to_string(),
-                    field_type: super::FieldType::Telemetry,
+                    field_type: super::FieldKind::Telemetry,
                     raw_field: "f".to_string(),
                     value: super::ValueParams {
                         slope: f64::INFINITY,
@@ -625,7 +664,7 @@ value = { slope = 0.0, offset = 0.0 }
                 "ECU".to_string(),
                 vec![super::MappingEntry {
                     name: "x".to_string(),
-                    field_type: super::FieldType::Telemetry,
+                    field_type: super::FieldKind::Telemetry,
                     raw_field: "f".to_string(),
                     value: super::ValueParams {
                         slope: 1.0,
@@ -683,14 +722,20 @@ raw_field = "valve_raw"
         .expect("mapping should parse");
 
         let telemetry = mapping
-            .get_mapping_for_raw("ECU", "pressure_adc")
+            .get_mapping_for_raw_field_name("ECU", "pressure_adc", super::FieldKind::Telemetry)
             .expect("telemetry mapping should exist");
         assert_eq!(telemetry.mapping_entry.name, "tank_pressure");
 
         let parameter = mapping
-            .get_mapping_for_raw("ECU", "valve_raw")
+            .get_mapping_for_raw_field_name("ECU", "valve_raw", super::FieldKind::Parameter)
             .expect("parameter mapping should exist");
         assert_eq!(parameter.mapping_entry.name, "valve_opening");
+
+        assert!(
+            mapping
+                .get_mapping_for_raw_field_name("ECU", "valve_raw", super::FieldKind::Telemetry)
+                .is_none()
+        );
     }
 
     #[test]
@@ -998,7 +1043,7 @@ value = { slope = 1.0, offset = 0.0 }
         let path = std::env::temp_dir().join(format!(
             "ferro_flow_mapping_missing_{}_{}.toml",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
 
         let error = Mapping::load_mapping_from_file(path.to_str().unwrap())
@@ -1011,7 +1056,7 @@ value = { slope = 1.0, offset = 0.0 }
         let path = std::env::temp_dir().join(format!(
             "ferro_flow_mapping_missing_dir_{}_{}",
             std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+            jiff::Timestamp::now().as_nanosecond()
         ));
 
         let error = Mapping::load_mapping_from_path(path.to_str().unwrap())

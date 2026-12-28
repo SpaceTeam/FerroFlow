@@ -5,10 +5,10 @@ use diesel::prelude::*;
 use std::{
     sync::mpsc::{self, RecvTimeoutError},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-pub use self::models::FieldLog;
+pub use self::models::{DataType, FieldLog};
 use crate::events::EventKind;
 use crate::{
     db::timescale_schema::field_logs,
@@ -19,6 +19,11 @@ mod models;
 mod schema;
 mod timescale_schema;
 
+/// A batch is flushed once it has this many rows.
+const MAX_BATCH_SIZE: usize = 1000;
+/// How long a row waits for its batch to fill up, at most.
+const MAX_FLUSH_DELAY: Duration = Duration::from_millis(100);
+
 pub fn spawn_logging_worker<'a>(
     database_url: String,
     event_dispatcher: &'a events::EventDispatcher,
@@ -28,56 +33,51 @@ pub fn spawn_logging_worker<'a>(
         PgConnection::establish(&database_url).context("failed to connect to database")?;
     let (tx, rx) = mpsc::channel::<events::Event>();
 
-    let events = vec![EventKind::Shutdown, EventKind::NodeFieldUpdated];
+    let events = vec![EventKind::Shutdown, EventKind::FieldUpdated];
     event_dispatcher.subscribe(tx, events, "Database logging thread");
 
     scope.spawn(move || {
         // Write to the db in batches for better performance
         let mut batch: Vec<FieldLog> = Vec::new();
-        let batch_size_limit = 100;
-        let flush_timeout = Duration::from_millis(100);
+        // The latest time at which the current batch should be flushd.
+        let mut flush_at: Option<Instant> = None;
 
         loop {
-            match rx.recv_timeout(flush_timeout) {
-                Ok(Event::NodeFieldUpdated(log)) => {
-                    batch.push(log);
-                    if batch.len() < batch_size_limit {
-                        continue;
-                    }
-                    if let Err(error) = flush_batch(&mut conn, &mut batch) {
-                        eprintln!("Database logging worker error: {error:#}");
-                    }
+            let event = match flush_at {
+                Some(flush_at) => rx.recv_timeout(flush_at.duration_since(Instant::now())),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+
+            let shutdown = match event {
+                Ok(Event::FieldUpdated(update)) => {
+                    batch.push(FieldLog::from(update.as_ref()));
+                    flush_at.get_or_insert_with(|| Instant::now() + MAX_FLUSH_DELAY);
+                    false
                 }
-                Ok(Event::Shutdown) => {
-                    if !batch.is_empty()
-                        && let Err(error) = flush_batch(&mut conn, &mut batch)
-                    {
-                        eprintln!("Database logging worker error: {error:#}");
-                    }
-                    println!("Worker shutting down gracefully.");
-                    break;
+                Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => true,
+                // Ignore other events
+                Ok(_) | Err(RecvTimeoutError::Timeout) => false,
+            };
+
+            let flush_due = flush_at.is_some_and(|flush_at| Instant::now() >= flush_at);
+            // Rows are added one at a time, so this is true once per batch. After a failed flush the
+            // batch is larger and waits for the next deadline instead of retrying on every event.
+            let batch_full = batch.len() == MAX_BATCH_SIZE;
+            if !batch.is_empty() && (shutdown || flush_due || batch_full) {
+                if let Err(error) = flush_batch(&mut conn, &mut batch) {
+                    eprintln!("Database logging worker error: {error:#}");
                 }
-                Ok(_) => {
-                    // Ignore other events
+                if batch.is_empty() {
+                    flush_at = None;
+                } else {
+                    // We failed to flush, retry later
+                    flush_at = Some(Instant::now() + MAX_FLUSH_DELAY);
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    if let Err(error) = flush_batch(&mut conn, &mut batch) {
-                        eprintln!("Database logging worker error: {error:#}");
-                    }
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    if let Err(error) = flush_batch(&mut conn, &mut batch) {
-                        eprintln!("Database logging worker error: {error:#}");
-                    }
-                    println!("Worker shutting down gracefully.");
-                    break;
-                }
+            }
+
+            if shutdown {
+                println!("Worker shutting down gracefully.");
+                break;
             }
         }
     });
@@ -99,9 +99,9 @@ fn flush_batch(conn: &mut PgConnection, batch: &mut Vec<FieldLog>) -> Result<()>
 mod tests {
     use std::{thread, time::Duration};
 
-    use chrono::Utc;
     use diesel::{QueryDsl, RunQueryDsl, dsl::count_star};
     use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+    use jiff::Timestamp;
     use serde_json::json;
     use testcontainers::{
         GenericImage, ImageExt,
@@ -110,6 +110,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::nodes::{FieldKind, FieldUpdateSource};
 
     const MIGRATIONS: EmbeddedMigrations = embed_migrations!("./migrations");
 
@@ -117,12 +118,19 @@ mod tests {
     fn flush_batch_inserts_logs_into_timescaledb() {
         let (_container, database_url) = start_timescaledb_test_database();
         let mut conn = connect_with_retry(&database_url);
+        // 2024-03-09T16:00:01.234Z
+        let timestamp = Timestamp::from_millisecond(1_710_000_001_234).unwrap();
         let mut batch = vec![FieldLog {
-            timestamp: Utc::now(),
+            timestamp,
             node_id: 7,
             field_id: 11,
             field_name: "temperature".into(),
             field_value: json!(42),
+            node_name: "ECU".into(),
+            mapped_name: Some("tank_temperature".into()),
+            field_kind: FieldKind::Telemetry,
+            data_type: DataType::UInt16,
+            source: FieldUpdateSource::TelemetryUpdate,
         }];
 
         flush_batch(&mut conn, &mut batch).expect("batch insert should succeed");
@@ -135,6 +143,117 @@ mod tests {
             .expect("row count query should succeed");
 
         assert_eq!(row_count, 1);
+
+        // Postgres must see the same instant that was written...
+        let stored_millis = field_logs::table
+            .select(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "(extract(epoch from timestamp) * 1000)::bigint",
+            ))
+            .first::<i64>(&mut conn)
+            .expect("timestamp query should succeed");
+        assert_eq!(stored_millis, 1_710_000_001_234);
+
+        // ...and reading it back must give the original timestamp.
+        let stored = field_logs::table
+            .select(field_logs::timestamp)
+            .first::<Timestamp>(&mut conn)
+            .expect("timestamp query should succeed");
+        assert_eq!(stored, timestamp);
+
+        let metadata = field_logs::table
+            .select((
+                field_logs::node_name,
+                field_logs::mapped_name,
+                field_logs::field_kind,
+                field_logs::data_type,
+                field_logs::source,
+            ))
+            .first::<(
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+            )>(&mut conn)
+            .expect("metadata query should succeed");
+        assert_eq!(
+            metadata,
+            (
+                Some("ECU".into()),
+                Some("tank_temperature".into()),
+                Some("telemetry".into()),
+                Some("uint16".into()),
+                Some("telemetry_update".into()),
+            )
+        );
+    }
+
+    /// Grafana queries filter on these texts, so renaming a Rust variant must not change them.
+    #[test]
+    fn enums_are_stored_as_stable_text() {
+        use diesel::{IntoSql, sql_types::Text};
+
+        let (_container, database_url) = start_timescaledb_test_database();
+        let mut conn = connect_with_retry(&database_url);
+        macro_rules! assert_stored_as {
+            ($($value:expr => $text:literal),* $(,)?) => {$(
+                let stored = diesel::select($value.into_sql::<Text>())
+                    .get_result::<String>(&mut conn)
+                    .expect("enum should be writable as text");
+                assert_eq!(stored, $text);
+            )*};
+        }
+
+        assert_stored_as! {
+            FieldKind::Telemetry => "telemetry",
+            FieldKind::Parameter => "parameter",
+            FieldUpdateSource::TelemetryUpdate => "telemetry_update",
+            FieldUpdateSource::FieldGetRes => "field_get_response",
+            FieldUpdateSource::ParameterSetConfirmation => "parameter_set_confirmation",
+            DataType::Float32 => "float32",
+            DataType::Int32 => "int32",
+            DataType::Int16 => "int16",
+            DataType::Int8 => "int8",
+            DataType::UInt32 => "uint32",
+            DataType::UInt16 => "uint16",
+            DataType::UInt8 => "uint8",
+            DataType::Boolean => "boolean",
+        }
+    }
+
+    #[test]
+    fn field_log_from_update_contains_field_metadata() {
+        use crate::nodes::{ChangedBy, FieldDescriptor, FieldKey, FieldUpdate};
+        use liquidcan::payloads::{CanDataType, CanDataValue};
+
+        let timestamp = Timestamp::from_second(100).unwrap();
+        let log = FieldLog::from(&FieldUpdate {
+            field: FieldDescriptor {
+                key: FieldKey {
+                    node_id: 5,
+                    field_id: 20,
+                },
+                node_name: "ECU".into(),
+                raw_field_name: "valve_raw".into(),
+                mapped_name: Some("valve_opening".into()),
+                kind: FieldKind::Parameter,
+                data_type: CanDataType::UInt8,
+            },
+            timestamp,
+            value: CanDataValue::UInt8(100),
+            source: FieldUpdateSource::ParameterSetConfirmation,
+            changed_by: Some(ChangedBy::Node),
+        });
+
+        assert_eq!(log.timestamp, timestamp);
+        assert_eq!((log.node_id, log.field_id), (5, 20));
+        assert_eq!(log.field_name, "valve_raw");
+        assert_eq!(log.field_value, json!(100));
+        assert_eq!(log.node_name, "ECU");
+        assert_eq!(log.mapped_name.as_deref(), Some("valve_opening"));
+        assert_eq!(log.field_kind, FieldKind::Parameter);
+        assert_eq!(log.data_type, DataType::UInt8);
+        assert_eq!(log.source, FieldUpdateSource::ParameterSetConfirmation);
     }
 
     fn start_timescaledb_test_database() -> (testcontainers::Container<GenericImage>, String) {

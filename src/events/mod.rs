@@ -1,8 +1,9 @@
 //! Events that are dispatched by one module and listened to by another.
 
 use std::hash::Hash;
-use std::sync::{RwLock, mpsc::Sender};
+use std::sync::{Arc, RwLock, mpsc::Sender};
 
+use crate::nodes::FieldUpdate;
 use crate::sequence::Sequence;
 use liquidcan::{CanMessage, CanMessageId};
 use socketcan::CanAnyFrame;
@@ -13,7 +14,16 @@ pub enum Event {
         id: CanMessageId,
         message: CanMessage,
     },
-    NodeFieldUpdated(crate::db::FieldLog),
+    /// A field's cached value was updated.
+    FieldUpdated(Arc<FieldUpdate>),
+    /// A problem with a node that operators should see, e.g. it rejected a parameter write.
+    /// `field_id` is set when the problem concerns a single field.
+    NodeError {
+        node_id: u8,
+        field_id: Option<u8>,
+        message: String,
+    },
+    NodeListUpdated,
     Shutdown,
     #[allow(unused)]
     SendCanMessage {
@@ -36,18 +46,22 @@ pub enum Event {
 #[derive(Debug, Hash, Eq, PartialEq)]
 pub enum EventKind {
     CanMessageReceived,
-    NodeFieldUpdated,
+    FieldUpdated,
+    NodeError,
+    NodeListUpdated,
     Shutdown,
     SendCanMessage,
     RelayCanMessage,
     Sequence,
 }
 
-impl From<Event> for EventKind {
-    fn from(value: Event) -> Self {
+impl From<&Event> for EventKind {
+    fn from(value: &Event) -> Self {
         match value {
             Event::CanMessageReceived { .. } => EventKind::CanMessageReceived,
-            Event::NodeFieldUpdated(_) => EventKind::NodeFieldUpdated,
+            Event::FieldUpdated(_) => EventKind::FieldUpdated,
+            Event::NodeError { .. } => EventKind::NodeError,
+            Event::NodeListUpdated => EventKind::NodeListUpdated,
             Event::Shutdown => EventKind::Shutdown,
             Event::SendCanMessage { .. } => EventKind::SendCanMessage,
             Event::RelayCanMessage { .. } => EventKind::RelayCanMessage,
@@ -99,7 +113,7 @@ impl EventDispatcher {
         for listener in self.listeners.read().unwrap().iter() {
             if !listener
                 .subscribed_events
-                .contains(&EventKind::from(event.clone()))
+                .contains(&EventKind::from(&event))
             {
                 continue;
             }
