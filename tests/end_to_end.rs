@@ -14,6 +14,7 @@ use diesel::{
     sql_types::{Jsonb, Text},
 };
 use harness::{Connection, Ecu, FerroFlow, FerroFlowConfig, Vcan, Webserver};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 const MAPPING: &str = r#"
@@ -150,6 +151,7 @@ fn webserver_can_change_parameters_unless_they_are_locked() {
     );
 
     // 35 % is raw 50 with the inverse mapping.
+    let start = Timestamp::now().as_millisecond();
     connection.send(
         "set_parameter",
         json!({ "field": { "value_type": "mapped", "field_name": "main_valve" }, "value": 35 }),
@@ -162,7 +164,11 @@ fn webserver_can_change_parameters_unless_they_are_locked() {
     assert_eq!(confirmation["changed_by"], "ferroflow");
     // Ask the ECU itself, so the test doesn't rely on what FerroFlow remembers.
     request_field(&mut connection, "main_valve");
-    wait_for_field_response(&mut connection, "ECU:valve_raw", &json!(50));
+    let response = wait_for_field_response(&mut connection, "ECU:valve_raw", &json!(50));
+    let confirmed_at = confirmation["timestamp"].as_i64().unwrap();
+    let answered_at = response["timestamp"].as_i64().unwrap();
+    assert!(start <= confirmed_at && confirmed_at <= answered_at);
+    assert!(answered_at <= Timestamp::now().as_millisecond());
 
     connection.send(
         "set_parameter",

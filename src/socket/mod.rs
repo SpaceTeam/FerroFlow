@@ -684,6 +684,7 @@ struct FieldContent {
 /// A single field value, as sent in `field_get_response` and `parameter_set_confirmation`.
 #[derive(Serialize)]
 struct FieldValueContent {
+    timestamp: i64,
     node_id: u8,
     node_name: String,
     raw_name: String,
@@ -698,6 +699,7 @@ struct FieldValueContent {
 impl FieldValueContent {
     fn from_field(node_id: u8, field: FieldValueSnapshot) -> Self {
         Self {
+            timestamp: field.timestamp.as_millisecond(),
             node_id,
             node_name: field.node_name,
             raw_name: field.raw_name,

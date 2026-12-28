@@ -224,6 +224,7 @@ The naming rules for unmapped fields are the same as for `telemetry`.
 {
     "type": "field_get_response",
     "content": {
+        "timestamp": 1710000000500,
         "node_id": 5,
         "node_name": "ECU",
         "raw_name": "ECU:pressure_adc",
@@ -248,6 +249,7 @@ Sent when a node confirms a parameter write, whether requested with `set_paramet
 {
     "type": "parameter_set_confirmation",
     "content": {
+        "timestamp": 1710000000500,
         "node_id": 5,
         "node_name": "ECU",
         "raw_name": "ECU:valve_raw",
